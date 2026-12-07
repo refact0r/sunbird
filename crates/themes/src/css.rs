@@ -11,9 +11,17 @@ use serde::{
    Serialize,
 };
 
-use crate::params::{
-   self,
-   Param,
+use crate::{
+   params::{
+      self,
+      Param,
+   },
+   read::{
+      Statement,
+      comments,
+      declarations,
+      statements,
+   },
 };
 
 /// Whether a theme or block targets Discord's dark or light mode.
@@ -56,10 +64,19 @@ pub struct ParsedCss {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scope {
+pub(crate) enum Scope {
    Both,
    Dark,
    Light,
+}
+
+impl Scope {
+   pub(crate) const fn includes(self, mode: ThemeMode) -> bool {
+      matches!(
+         (self, mode),
+         (Self::Both, _) | (Self::Dark, ThemeMode::Dark) | (Self::Light, ThemeMode::Light)
+      )
+   }
 }
 
 /// Returns whether a single simple selector token is a global/root or Discord
@@ -131,6 +148,16 @@ fn classify_single_selector(selector: &str) -> Option<Scope> {
    }
 }
 
+/// The scope of a block the token reader takes, one whose every selector is
+/// a global or theme scope.
+pub(crate) fn global_scope(selector_list: &str) -> Option<Scope> {
+   selector_list
+      .split(',')
+      .all(|selector| classify_single_selector(selector).is_some())
+      .then(|| classify_selector(selector_list))
+      .flatten()
+}
+
 /// Classifies a comma-separated selector list by unioning the scopes of all
 /// global/theme selectors in the list (skipping component-only rules).
 fn classify_selector(selector_list: &str) -> Option<Scope> {
@@ -159,13 +186,16 @@ fn classify_selector(selector_list: &str) -> Option<Scope> {
 fn strip_comments_and_meta(css: &str) -> (String, ThemeMeta) {
    let mut clean = String::with_capacity(css.len());
    let mut meta = ThemeMeta::default();
-   let mut rest = css;
-   while let Some(start) = rest.find("/*") {
-      clean.push_str(&rest[..start]);
-      let Some(len) = rest[start + 2..].find("*/") else {
-         return (clean, meta);
+   let mut kept = 0;
+   for at in comments(css) {
+      clean.push_str(&css[kept..at.start]);
+      kept = at.end;
+      let Some(comment) = css[at]
+         .strip_prefix("/*")
+         .and_then(|inside| inside.strip_suffix("*/"))
+      else {
+         continue;
       };
-      let comment = &rest[start + 2..start + 2 + len];
       for raw_line in comment.lines() {
          let line = raw_line.trim().trim_start_matches('*').trim();
          let Some(tagged) = line.strip_prefix('@') else {
@@ -203,64 +233,17 @@ fn strip_comments_and_meta(css: &str) -> (String, ThemeMeta) {
             _ => {},
          }
       }
-      rest = &rest[start + 2 + len + 2..];
    }
-   clean.push_str(rest);
+   clean.push_str(&css[kept..]);
    (clean, meta)
 }
 
 /// Extracts `--name: value` declarations from a single declaration block body.
 fn parse_declarations(body: &str, out: &mut BTreeMap<String, String>) {
-   let mut pos = 0;
-   let bytes = body.as_bytes();
-   while pos < bytes.len() {
-      // Skip whitespace and semicolons.
-      while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n' | b';') {
-         pos += 1;
-      }
-      if pos >= bytes.len() {
-         break;
-      }
-      // Scan to the end of this declaration, honoring quotes and parentheses so
-      // `url("data:image/png;base64,...")` does not split on `;`.
-      let start = pos;
-      let mut paren = 0usize;
-      let mut quote: Option<u8> = None;
-      let mut colon = None;
-      while pos < bytes.len() {
-         let b = bytes[pos];
-         if let Some(q) = quote {
-            if b == b'\\' && pos + 1 < bytes.len() {
-               pos += 2;
-               continue;
-            }
-            if b == q {
-               quote = None;
-            }
-         } else {
-            match b {
-               b'"' | b'\'' => quote = Some(b),
-               b'(' => paren += 1,
-               b')' => paren = paren.saturating_sub(1),
-               b':' if paren == 0 && colon.is_none() => colon = Some(pos),
-               b';' if paren == 0 => break,
-               _ => {},
-            }
-         }
-         pos += 1;
-      }
-      let end = pos;
-      if pos < bytes.len() && bytes[pos] == b';' {
-         pos += 1;
-      }
-      let Some(colon) = colon else {
-         continue;
-      };
-      let name = body[start..colon].trim();
+   for (name, raw_val) in declarations(body, 0).filter_map(|declaration| declaration.said.ok()) {
       if !name.starts_with("--") || name.contains([' ', '\t', '\r', '\n', '{', '}', '(', ')']) {
          continue;
       }
-      let raw_val = body[colon + 1..end].trim();
       let val = strip_important(raw_val);
       if !val.is_empty() {
          out.insert(name.to_ascii_lowercase(), val.to_owned());
@@ -270,7 +253,7 @@ fn parse_declarations(body: &str, out: &mut BTreeMap<String, String>) {
 
 /// Strips a trailing `!important` token only when it appears outside quotes at
 /// the end of `value`.
-fn strip_important(value: &str) -> &str {
+pub(crate) fn strip_important(value: &str) -> &str {
    let trimmed = value.trim();
    let bytes = trimmed.as_bytes();
    let mut quote: Option<u8> = None;
@@ -302,7 +285,7 @@ fn strip_important(value: &str) -> &str {
    trimmed
 }
 
-fn classify_media(selector: &str) -> Option<Scope> {
+pub(crate) fn classify_media(selector: &str) -> Option<Scope> {
    let lower = selector.to_ascii_lowercase();
    let rest = lower.strip_prefix("@media")?;
    if !rest.contains("prefers-color-scheme") {
@@ -317,7 +300,7 @@ fn classify_media(selector: &str) -> Option<Scope> {
    }
 }
 
-const MAX_MEDIA_DEPTH: usize = 8;
+pub(crate) const MAX_MEDIA_DEPTH: usize = 8;
 
 /// Whether `css` declares a `@shader background` block outside comments.
 /// Strings and nested blocks aren't told apart, which only matters for a
@@ -362,67 +345,11 @@ fn parse_blocks(
    if depth > MAX_MEDIA_DEPTH {
       return false;
    }
-   let bytes = clean.as_bytes();
-   let mut pos = 0;
    let mut found_block = false;
-   while pos < bytes.len() {
-      let mut sel_start = pos;
-      let mut paren = 0usize;
-      let mut quote: Option<u8> = None;
-      while pos < bytes.len() {
-         let b = bytes[pos];
-         if let Some(q) = quote {
-            if b == b'\\' && pos + 1 < bytes.len() {
-               pos += 2;
-               continue;
-            }
-            if b == q {
-               quote = None;
-            }
-         } else {
-            match b {
-               b'"' | b'\'' => quote = Some(b),
-               b'(' => paren += 1,
-               b')' => paren = paren.saturating_sub(1),
-               // Skip top-level semicolon-terminated statements (`@import`,
-               // `@charset`, etc.) so they never swallow the next selector.
-               b';' if paren == 0 => sel_start = pos + 1,
-               b'{' => break,
-               _ => {},
-            }
-         }
-         pos += 1;
-      }
-      if pos >= bytes.len() {
-         break;
-      }
-      let selector = clean[sel_start..pos].trim();
-      let body_start = pos + 1;
-      pos += 1;
-      let mut brace_depth = 1usize;
-      quote = None;
-      while pos < bytes.len() && brace_depth > 0 {
-         let b = bytes[pos];
-         if let Some(q) = quote {
-            if b == b'\\' && pos + 1 < bytes.len() {
-               pos += 2;
-               continue;
-            }
-            if b == q {
-               quote = None;
-            }
-         } else {
-            match b {
-               b'"' | b'\'' => quote = Some(b),
-               b'{' => brace_depth += 1,
-               b'}' => brace_depth -= 1,
-               _ => {},
-            }
-         }
-         pos += 1;
-      }
-      let body_end = if brace_depth == 0 { pos - 1 } else { pos };
-      let body = &clean[body_start..body_end];
+   for Statement { head, body, .. } in statements(clean, 0).0 {
+      let (selector, Some((body, _))) = (head, body) else {
+         continue;
+      };
       found_block = true;
 
       // Honor `@media (prefers-color-scheme: dark|light)` up to `MAX_MEDIA_DEPTH`
@@ -466,12 +393,12 @@ fn parse_blocks(
    found_block
 }
 
-const MAX_VAR_DEPTH: usize = 16;
+pub(crate) const MAX_VAR_DEPTH: usize = 16;
 const MAX_VAR_EXPANSIONS: usize = 4096;
-const MAX_VAR_BYTES: usize = 16_384;
+pub(crate) const MAX_VAR_BYTES: usize = 16_384;
 
 /// Finds the first ASCII-case-insensitive `var(` call in `s`.
-fn find_var_call(s: &str) -> Option<usize> {
+pub(crate) fn find_var_call(s: &str) -> Option<usize> {
    let bytes = s.as_bytes();
    bytes
       .windows(4)
@@ -577,7 +504,7 @@ pub fn resolve_all_vars(vars: &BTreeMap<String, String>) -> BTreeMap<String, Str
    out
 }
 
-fn split_balanced_paren(s: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_balanced_paren(s: &str) -> Option<(&str, &str)> {
    let bytes = s.as_bytes();
    let mut depth = 1usize;
    let mut quote: Option<u8> = None;
@@ -610,7 +537,7 @@ fn split_balanced_paren(s: &str) -> Option<(&str, &str)> {
    None
 }
 
-fn split_top_level_comma(s: &str) -> (&str, Option<&str>) {
+pub(crate) fn split_top_level_comma(s: &str) -> (&str, Option<&str>) {
    let bytes = s.as_bytes();
    let mut depth = 0usize;
    let mut quote: Option<u8> = None;

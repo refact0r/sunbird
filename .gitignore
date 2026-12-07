@@ -61,6 +61,7 @@
 !docs/
 !docs/phoenix-*.json
 !docs/phoenix-*.md
+!docs/element-rules.md
 
 !wit/
 !wit/*.wit
