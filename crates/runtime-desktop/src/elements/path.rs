@@ -75,6 +75,10 @@ impl<'a> Stack<'a> {
       }
    }
 
+   pub const fn bytes(&self) -> &'a [u8] {
+      self.bytes
+   }
+
    pub const fn len(&self) -> usize {
       self.bytes.len() / self.entry
    }

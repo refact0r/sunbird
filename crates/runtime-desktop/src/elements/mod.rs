@@ -52,6 +52,7 @@ macro_rules! hook {
 }
 
 mod layout;
+mod paint;
 mod path;
 
 use std::{
@@ -92,6 +93,7 @@ use phoenix_sigs::{
       },
       elements_target,
       gpui_layout::GpuiLayout,
+      paint::Paints,
    },
 };
 use phoenix_themes::{
@@ -116,6 +118,7 @@ struct Found {
    layout: ElementLayout,
    styles: ElementStyles,
    gpui:   &'static GpuiLayout,
+   paints: Paints,
    names:  path::Names,
 }
 
@@ -186,6 +189,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          layout: crate::located::ELEMENT_LAYOUT.get(ix)?,
          styles: crate::located::ELEMENT_STYLES.get(ix)?,
          gpui:   crate::gpui::layout().ok_or("GPUI layouts did not decode")?,
+         paints: crate::located::ELEMENT_PAINTS.get(ix)?,
          names:  path::Names::new((fade.element_id_tag, fade.element_id_str), image),
       })
    })();
@@ -196,9 +200,14 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 
 /// Hooks every function, up to the first that does not go in.
 fn attach(image: &Image<'static>, found: &Found) -> Result<(), String> {
+   let [glyph, picture, svg, quad] = &paint::HOOKS;
    let hooks = [
       (&layout::DIV, found.layout.div_layout),
       (&layout::CHILDREN, found.layout.children_layout),
+      (glyph, found.paints.glyph),
+      (picture, found.paints.image),
+      (svg, found.paints.svg),
+      (quad, found.paints.quad),
    ];
    for (hook, target) in hooks {
       let detour = hook.detour as *const () as usize;
@@ -336,6 +345,7 @@ struct Flushed {
    fonts:      Fonts,
    /// What the last flush put in effect, which `off` may have taken since.
    showing:    Option<(Arc<Elements>, ThemeMode)>,
+   generation: u64,
 }
 
 impl Flushed {
@@ -365,9 +375,11 @@ impl Flushed {
       for width in &MEASURED {
          width.store(f32::NAN.to_bits(), Ordering::Relaxed);
       }
+      self.generation += 1;
+      let generation = self.generation;
       let repaint = self.showing.is_some() || showing.is_some();
       self.showing = showing.clone().map(|elements| (elements, mode));
-      IN_EFFECT.set(showing.map(|elements| Rc::new(InEffect { elements, mode })));
+      IN_EFFECT.set(showing.map(|elements| Rc::new(InEffect { elements, mode, generation })));
       repaint
    }
 
@@ -468,6 +480,8 @@ impl Hook {
 struct InEffect {
    elements:   Arc<Elements>,
    mode:       ThemeMode,
+   /// Counts what the flush put in effect, for what is kept per sheet.
+   generation: u64,
 }
 
 impl Deref for InEffect {
@@ -491,7 +505,7 @@ fn tint(under: [f32; 4], by: Color) -> [f32; 4] {
 }
 
 /// The rules in effect, if there are any and they are `wanted`. Asked for
-/// every element laid out, so it clones nothing to say no.
+/// every glyph painted, so it clones nothing to say no.
 fn sheet(wanted: impl FnOnce(&Sheet) -> bool) -> Option<Rc<InEffect>> {
    IN_EFFECT
       .try_with(|now| now.borrow().as_ref().filter(|sheet| wanted(sheet)).cloned())

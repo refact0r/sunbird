@@ -418,7 +418,10 @@ mod tests {
    };
 
    use super::*;
-   use crate::mana_theme::tests::TEST_LOCK;
+   use crate::{
+      elements::paint::HOOKS,
+      mana_theme::tests::TEST_LOCK,
+   };
 
    /// A block is as large as the allocator rounds its size to.
    #[cfg(target_os = "macos")]
@@ -550,7 +553,7 @@ mod tests {
          d: [9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0],
       };
       FRAMES.set(vec![Frame::default()]);
-      for hook in [&DIV, &CHILDREN] {
+      for hook in [&DIV, &CHILDREN].into_iter().chain(&HOOKS) {
          let _ = hook.original.set(original);
          // SAFETY: the test's own original, which reads nothing.
          let answer = unsafe {

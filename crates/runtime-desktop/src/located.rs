@@ -310,6 +310,8 @@ pub static ELEMENT_STYLES: Locator<locate::elements::ElementStyles> =
    Locator::new("elements::element_styles", |ix| {
       locate::elements::element_styles(ix, &GPUI.get(ix)?, &GPUI_LAYOUTS.get(ix)?)
    });
+pub static ELEMENT_PAINTS: Locator<locate::paint::Paints> =
+   Locator::new("paint::paints", |ix| locate::paint::paints(ix));
 pub static SCENE_DRAW: Locator<SceneDraw> =
    Locator::new("mana_theme::scene_draw", |ix| mana_theme::scene_draw(ix));
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
