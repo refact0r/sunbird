@@ -603,9 +603,10 @@ fn debug_fields(ix: &Index<'_>, func: &Func<'_>, depth: usize) -> HashMap<String
    out
 }
 
-/// `<StyleRefinement as Debug>::fmt`, the one loader of the bare type name that
-/// prints `text`, `padding` and `gap`.
-fn style_offsets(ix: &Index<'_>, bytes: usize) -> Found<StyleOffsets> {
+/// `StyleRefinement`'s field offsets by name, from `<StyleRefinement as
+/// Debug>::fmt`, the one loader of the bare type name that prints `text`,
+/// `padding` and `gap`.
+pub(crate) fn style_fields(ix: &Index<'_>) -> Found<HashMap<String, usize>> {
    let names = ix
       .text(b"StyleRefinement")
       .into_iter()
@@ -628,7 +629,12 @@ fn style_offsets(ix: &Index<'_>, bytes: usize) -> Found<StyleOffsets> {
          found.len()
       ));
    }
-   let fields = found.remove(0);
+   Ok(found.remove(0))
+}
+
+/// [`StyleOffsets`] from [`style_fields`], with the text lines it decodes.
+fn style_offsets(ix: &Index<'_>, bytes: usize) -> Found<StyleOffsets> {
+   let fields = style_fields(ix)?;
    let mut style = style_from_fields(&fields, bytes)?;
    style.underline = text_line(ix, &fields, "underline", "UnderlineStyle", true);
    style.strikethrough = text_line(ix, &fields, "strikethrough", "StrikethroughStyle", false);

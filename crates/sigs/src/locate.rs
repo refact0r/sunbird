@@ -1485,6 +1485,17 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "element nodes",
+      families: DESKTOP,
+      run:      |ix| {
+         on_elements_target(ix, || {
+            let found = elements::node_layout(ix)?;
+            Ok(format!("request {}, {:x?}", hookable(ix, found.request)?, found.style))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "scene draw",
       families: DESKTOP,
       run:      |ix| {
