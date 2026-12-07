@@ -91,6 +91,7 @@ use phoenix_sigs::{
       elements::{
          ElementLayout,
          ElementStyles,
+         NodeLayout,
       },
       elements_target,
       gpui_layout::GpuiLayout,
@@ -109,6 +110,7 @@ use phoenix_themes::{
       Sheet,
       Src,
       props::Measures,
+      selector::Target,
    },
 };
 
@@ -125,6 +127,7 @@ struct Found {
    paints: Paints,
    /// `None` where labels are off.
    text:   Option<TextLayout>,
+   nodes:  NodeLayout,
    names:  path::Names,
 }
 
@@ -197,6 +200,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          gpui:   crate::gpui::layout().ok_or("GPUI layouts did not decode")?,
          paints: crate::located::ELEMENT_PAINTS.get(ix)?,
          text:   crate::located::ELEMENT_LABELS.get(ix).map_err(|why| label::stop(&why)).ok(),
+         nodes:  crate::located::ELEMENT_NODES.get(ix)?,
          names:  path::Names::new((fade.element_id_tag, fade.element_id_str), image),
       })
    })();
@@ -211,6 +215,7 @@ fn attach(image: &Image<'static>, found: &Found) -> Result<(), String> {
    let hooks = [
       (&layout::DIV, found.layout.div_layout),
       (&layout::CHILDREN, found.layout.children_layout),
+      (&layout::NODE, found.nodes.request),
       (glyph, found.paints.glyph),
       (picture, found.paints.image),
       (svg, found.paints.svg),
@@ -522,7 +527,7 @@ impl Deref for InEffect {
 /// Whether `sheet` has rules applied as an element is laid out, which the
 /// layout hooks need to follow the path.
 fn lays_out(sheet: &Sheet) -> bool {
-   sheet.index.has_containers()
+   sheet.index.has_containers() || sheet.index.any_ending_in(Target::Node)
 }
 
 /// What `background-tint: by` makes of Discord's solid color `under`.

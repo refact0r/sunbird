@@ -150,6 +150,8 @@ pub fn read<'a>(
    stack: Stack<'a>,
    levels: &mut [Level<'a>; DEEPEST],
 ) -> Option<usize> {
+   #[cfg(test)]
+   tests::READS.set(tests::READS.get() + 1);
    let (mut count, mut start) = (0, 0);
    for frame in frames {
       let end = frame.id_len.clamp(start, stack.len());
@@ -172,7 +174,14 @@ pub fn read<'a>(
 
 #[cfg(test)]
 pub mod tests {
+   use std::cell::Cell;
+
    use super::*;
+
+   thread_local! {
+      /// Counts the paths read.
+      pub static READS: Cell<usize> = const { Cell::new(0) };
+   }
 
    pub const ENTRY: usize = 40;
 

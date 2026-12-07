@@ -310,6 +310,8 @@ pub static ELEMENT_STYLES: Locator<locate::elements::ElementStyles> =
    Locator::new("elements::element_styles", |ix| {
       locate::elements::element_styles(ix, &GPUI.get(ix)?, &GPUI_LAYOUTS.get(ix)?)
    });
+pub static ELEMENT_NODES: Locator<locate::elements::NodeLayout> =
+   Locator::new("elements::node_layout", |ix| locate::elements::node_layout(ix));
 pub static ELEMENT_PAINTS: Locator<locate::paint::Paints> =
    Locator::new("paint::paints", |ix| locate::paint::paints(ix));
 pub static ELEMENT_LABELS: Locator<locate::paint::TextLayout> =

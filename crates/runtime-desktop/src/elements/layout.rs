@@ -1,15 +1,22 @@
 //! Container rules, written into each `Div`'s style as its layout begins,
-//! and the children's layout, which gives each child its place.
+//! and the children's layout, which gives each child its place. `node` rules
+//! are written into the finished style any other element hands the layout
+//! engine while a `Div` lays it out as one of its children.
 
 use std::{
-   cell::LazyCell,
+   cell::{
+      Cell,
+      LazyCell,
+   },
    sync::{
       Once,
       atomic::Ordering,
    },
 };
 
+use phoenix_sigs::locate::elements::NodeStyle;
 use phoenix_themes::elements::{
+   Sheet,
    props::{
       Axis,
       Block,
@@ -22,7 +29,10 @@ use phoenix_themes::elements::{
       Sizes,
    },
    rules::Rule,
-   selector::Level,
+   selector::{
+      Level,
+      Target,
+   },
 };
 
 use crate::{
@@ -55,9 +65,82 @@ use crate::{
 
 pub static DIV: Hook = hook!("div layout", lay_out_div);
 pub static CHILDREN: Hook = hook!("children layout", lay_out_children);
+pub static NODE: Hook = hook!("layout request", request_layout);
+
+thread_local! {
+   /// The window the outermost `Div` on this thread is being laid out in, 0
+   /// between layouts.
+   static WINDOW: Cell<usize> = const { Cell::new(0) };
+}
 
 /// `Option<ElementId>`'s `None`.
 const NO_ID: u8 = 0xFF;
+
+/// `(engine, &mut Style, children, count)`, the rem size and scale in float
+/// registers.
+///
+/// # Safety
+/// `call` is Discord's, of the layout engine's entry.
+unsafe fn request_layout(call: Call) -> usize {
+   // SAFETY: the style the engine is handed, `&mut Style`.
+   guard("styling a layout node", || unsafe { style_node(call.x[1]) });
+   // SAFETY: the caller's call.
+   unsafe { NODE.pass(&call) }
+}
+
+/// Runs `apply` for each rule of `sheet` ending in `target` that matches a
+/// leaf a `Div` is laying out as one of its children: its path is the `Div`'s,
+/// then any names pushed since, then the leaf at that child's place.
+fn leaf(sheet: &Sheet, stack: Stack<'_>, target: Target, apply: impl FnMut(&Rule)) {
+   let _ = FRAMES.try_with(|frames| {
+      let frames = frames.borrow();
+      let parent = frames.last().filter(|parent| parent.child.is_some())?;
+      let pushed = || stack.names(parent.id_len.min(stack.len()));
+      let mut names = parent.names;
+      pushed().for_each(|name| names.insert_name(name));
+      let mut rules = sheet
+         .index
+         .ending_in(target)
+         .map(|number| &sheet.rules[number as usize])
+         .filter(|rule| names.contains(&rule.required))
+         .peekable();
+      rules.peek()?;
+      let mut levels = [Level::EMPTY; DEEPEST];
+      let mut count = path::read(&frames, stack, &mut levels)?;
+      for (name, target) in pushed().map(|name| (name, Target::Div)).chain([(&[][..], target)]) {
+         *levels.get_mut(count)? = Level {
+            name,
+            place: parent.child,
+            target,
+            container: false,
+         };
+         count += 1;
+      }
+      rules.filter(|rule| rule.selector.matches(&levels[..count])).for_each(apply);
+      Some(())
+   });
+}
+
+/// Writes the `node` rules that match a box a `Div` is laying out as one of
+/// its children into the full `Style` it hands the layout engine.
+///
+/// # Safety
+/// `style` is the full `Style` being handed to the layout engine.
+unsafe fn style_node(style: usize) {
+   let wanted = |sheet: &Sheet| sheet.index.any_ending_in(Target::Node);
+   let (Some(sheet), Some(found)) = (sheet(wanted), FOUND.get()) else {
+      return;
+   };
+   // SAFETY: the window this thread lays out, 0 for none.
+   let stack = unsafe { found.stack(WINDOW.try_with(Cell::get).unwrap_or(0)) };
+   let Some(stack) = stack.filter(|_| style != 0) else {
+      return;
+   };
+   let (zoom, measured) = (zoom(), measured());
+   leaf(&sheet, stack, Target::Node, |rule| {
+      write_node(style as *mut u8, &found.nodes.style, &rule.props, zoom, &measured);
+   });
+}
 
 /// `(window, inspector_id, closure) -> LayoutId`, the closure's first word the
 /// `Div`. Gives the `Div` a frame for as long as its layout runs, and writes
@@ -71,6 +154,9 @@ unsafe fn lay_out_div(call: Call) -> usize {
    impl Drop for Leave {
       fn drop(&mut self) {
          let _ = FRAMES.try_with(|frames| frames.borrow_mut().truncate(self.0));
+         if self.0 == 0 {
+            let _ = WINDOW.try_with(|cell| cell.set(0));
+         }
       }
    }
    if sheet(lays_out).is_none() {
@@ -95,6 +181,7 @@ unsafe fn lay_out_div(call: Call) -> usize {
    let _leave = Leave(depth);
    if depth == 0 {
       super::paint::new_frame();
+      let _ = WINDOW.try_with(|cell| cell.set(window));
    }
    if let Some(found) = FOUND.get()
       && env != 0
@@ -366,6 +453,51 @@ fn write(boxed: &Boxed, props: &[Prop], zoom: f32, measured: &[f32]) {
    }
 }
 
+/// Writes the `node` declarations of `props` into a full `Style`, whose
+/// lengths are definite where a refinement's are, and which holds nothing
+/// else a `node` rule sets.
+fn write_node(style: *mut u8, at: &NodeStyle, props: &[Prop], zoom: f32, measured: &[f32]) {
+   // SAFETY: the caller's `Style`, whose fields `at` holds.
+   let put = |field: usize, word: u64| unsafe { style.add(field).cast::<u64>().write_unaligned(word) };
+   for prop in props {
+      match prop {
+         Prop::Edge(edges, side, len) => {
+            let (fields, word) = match edges {
+               Edges::Padding => (at.padding, definite_word(*len, zoom, measured)),
+               Edges::Margin => (at.margin, length_word(*len, zoom, measured)),
+               Edges::Inset => (at.inset, length_word(*len, zoom, measured)),
+               Edges::BorderWidth | Edges::Radius => continue,
+            };
+            if let (Some(word), Some(&field)) = (word, fields.get(usize::from(*side))) {
+               put(field, word);
+            }
+         },
+         Prop::Gap(len) => {
+            if let Some(word) = definite_word(*len, zoom, measured) {
+               at.gap.iter().for_each(|&field| put(field, word));
+            }
+         },
+         Prop::Size(sizes, axis, len) => {
+            let [width, height] = match sizes {
+               Sizes::Size => at.size,
+               Sizes::Min => at.min_size,
+               Sizes::Max => at.max_size,
+            };
+            if let Some(word) = length_word(*len, zoom, measured) {
+               put(if *axis == Axis::Width { width } else { height }, word);
+            }
+         },
+         // SAFETY: as `put`, one byte.
+         Prop::Position(placement) => unsafe {
+            style.add(at.position).write(u8::from(*placement == Placement::Absolute));
+         },
+         // SAFETY: as `put`, one byte.
+         Prop::Hidden => unsafe { style.add(at.display).write(gpui::DISPLAY_NONE) },
+         _ => {},
+      }
+   }
+}
+
 /// A gap or padding, which GPUI holds as a `DefiniteLength`: never `auto`.
 fn definite_word(len: Len, zoom: f32, measured: &[f32]) -> Option<u64> {
    length_word(len, zoom, measured).filter(|&word| word != gpui::LENGTH_AUTO)
@@ -413,19 +545,32 @@ fn length_word(len: Len, zoom: f32, measured: &[f32]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
    use std::{
-      cell::Cell,
-      sync::PoisonError,
+      rc::Rc,
+      sync::{
+         Arc,
+         PoisonError,
+      },
    };
 
    use phoenix_sigs::locate::gpui_layout::StyleOffsets;
    use phoenix_themes::{
       Color,
+      ThemeMode,
       ThemeSpec,
+      elements::selector::NameSet,
    };
 
    use super::*;
    use crate::{
-      elements::paint::HOOKS,
+      elements::{
+         IN_EFFECT,
+         InEffect,
+         paint::HOOKS,
+         path::tests::{
+            READS,
+            stack,
+         },
+      },
       mana_theme::tests::TEST_LOCK,
    };
 
@@ -559,7 +704,7 @@ mod tests {
          d: [9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0],
       };
       FRAMES.set(vec![Frame::default()]);
-      for hook in [&DIV, &CHILDREN].into_iter().chain(&HOOKS) {
+      for hook in [&DIV, &CHILDREN, &NODE].into_iter().chain(&HOOKS) {
          let _ = hook.original.set(original);
          // SAFETY: the test's own original, which reads nothing.
          let answer = unsafe {
@@ -569,5 +714,89 @@ mod tests {
          assert_eq!(FRAMES.with_borrow(Vec::len), 1, "{}", hook.what);
       }
       FRAMES.take();
+   }
+
+   /// An unnamed `Div` is a level of a leaf's path in a sheet without
+   /// container rules too.
+   #[test]
+   fn a_node_is_below_every_div_though_no_rule_styles_one() {
+      let css = "#list > node { gap: 1px; }\n#list > div > node { gap: 2px; }";
+      let elements = Arc::new(ThemeSpec::parse_css(css).elements);
+      IN_EFFECT.set(Some(Rc::new(InEffect {
+         elements,
+         mode: ThemeMode::Dark,
+         generation: 1,
+      })));
+      let bytes = stack(&[Some("list")]);
+      let stack = Stack::new(&bytes);
+      let frame = Frame {
+         child: Some((1, 1)),
+         ..Frame::default()
+      };
+      FRAMES.set(vec![frame; 2]);
+      container(stack, 0, true, |_| {});
+      container(stack, 1, false, |_| {});
+      let sheet = IN_EFFECT.take().expect("sheet");
+      let mut applied = Vec::new();
+      leaf(&sheet, stack, Target::Node, |rule| applied.extend(rule.props.iter().cloned()));
+      FRAMES.take();
+      assert_eq!(applied, [Prop::Gap(Len::Px(2.0))]);
+   }
+
+   /// A leaf's path is read only once a rule's names are all on it.
+   #[test]
+   fn a_leafs_path_waits_for_a_rule_whose_names_match() {
+      let css = "#list > node { gap: 1px; }";
+      let sheet = ThemeSpec::parse_css(css).elements.dark;
+      let applied = |name| {
+         let bytes = stack(&[Some(name)]);
+         let stack = Stack::new(&bytes);
+         let mut names = NameSet::default();
+         stack.names(0).for_each(|name| names.insert_name(name));
+         let frame = Frame {
+            id_len: 1,
+            named: true,
+            child: Some((1, 1)),
+            names,
+            ..Frame::default()
+         };
+         FRAMES.set(vec![frame]);
+         READS.set(0);
+         let mut applied = 0;
+         leaf(&sheet, stack, Target::Node, |_| applied += 1);
+         FRAMES.take();
+         (READS.get(), applied)
+      };
+      assert_eq!(applied("other"), (0, 0));
+      assert_eq!(applied("list"), (1, 1));
+   }
+
+   /// A `node` rule writes only what a full `Style` holds: no `auto` gap or
+   /// padding, which GPUI holds as definite lengths, and nothing a node has
+   /// no field for.
+   #[test]
+   fn a_node_rule_writes_only_what_a_style_holds() {
+      let at = NodeStyle {
+         display:  0,
+         position: 1,
+         padding:  [8, 16, 24, 32],
+         margin:   [40, 48, 56, 64],
+         inset:    [72, 80, 88, 96],
+         gap:      [104, 112],
+         size:     [120, 128],
+         min_size: [136, 144],
+         max_size: [152, 160],
+      };
+      let mut style = [0xAA_u8; 168];
+      let unwritten = [
+         Prop::Gap(Len::Auto),
+         Prop::Edge(Edges::Padding, 0, Len::Auto),
+         Prop::Opacity(0.5),
+         Prop::Edge(Edges::Radius, 0, Len::Px(4.0)),
+      ];
+      write_node(style.as_mut_ptr(), &at, &unwritten, 1.0, &[]);
+      assert_eq!(style, [0xAA; 168]);
+      write_node(style.as_mut_ptr(), &at, &[Prop::Gap(Len::Px(4.0))], 1.0, &[]);
+      assert_eq!(style[104..112], gpui::gpui_px(4.0).to_ne_bytes());
    }
 }
