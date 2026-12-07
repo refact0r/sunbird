@@ -304,6 +304,12 @@ pub static WAYLAND_FRAME: Locator<locate::WaylandFrame> =
 pub static SUBMENU: Locator<SubmenuLayout> = Locator::new("menu::submenu", |ix| menu::submenu(ix));
 pub static MANA_THEME: Locator<ManaTheme> =
    Locator::new("mana_theme::mana_theme", |ix| mana_theme::mana_theme(ix));
+pub static ELEMENT_LAYOUT: Locator<locate::elements::ElementLayout> =
+   Locator::new("elements::element_layout", |ix| locate::elements::element_layout(ix));
+pub static ELEMENT_STYLES: Locator<locate::elements::ElementStyles> =
+   Locator::new("elements::element_styles", |ix| {
+      locate::elements::element_styles(ix, &GPUI.get(ix)?, &GPUI_LAYOUTS.get(ix)?)
+   });
 pub static SCENE_DRAW: Locator<SceneDraw> =
    Locator::new("mana_theme::scene_draw", |ix| mana_theme::scene_draw(ix));
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]

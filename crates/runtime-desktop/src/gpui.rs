@@ -264,6 +264,13 @@ pub enum BtnSize {
 /// `h_full`) in GPUI's `StyleRefinement`.
 pub const W_FULL: u64 = 0x3F80_0000_0000_0002;
 
+/// Encodes `Some(Length::Auto)`.
+pub const LENGTH_AUTO: u64 = 0xFFFF_FFFF;
+
+/// `Option<Display>`'s `None` variant of taffy's `Display { Block, Flex, Grid,
+/// None }`.
+pub const DISPLAY_NONE: u8 = 3;
+
 /// Encodes `Some(AbsoluteLength::Pixels(px))` in GPUI's `StyleRefinement`.
 pub fn gpui_px(px: f32) -> u64 {
    u64::from(px.to_bits()) << 32
@@ -984,12 +991,31 @@ pub struct Style {
 }
 
 impl Style {
+   /// The `StyleRefinement` at `ptr`.
+   ///
+   /// # Safety
+   /// `ptr` is a live `StyleRefinement` of `at.bytes` bytes.
+   pub const unsafe fn at(ptr: *mut u8, at: &'static StyleOffsets) -> Self {
+      Self { ptr, at }
+   }
+
    fn put<T>(&self, field: usize, value: T) {
       if field + size_of::<T>() <= self.at.bytes {
          // SAFETY: `ptr` is the live `StyleRefinement` of `at.bytes` bytes that
          // `div_style_mut` returned, and the write is inside it.
          unsafe { self.ptr.add(field).cast::<T>().write_unaligned(value) };
       }
+   }
+
+   /// The pixels of a length field that holds pixels.
+   pub fn read_px(&self, field: usize) -> Option<f32> {
+      (field + 8 <= self.at.bytes)
+         .then(|| {
+            // SAFETY: `ptr` is a live `StyleRefinement` of `at.bytes` bytes.
+            unsafe { self.ptr.add(field).cast::<u64>().read_unaligned() }
+         })
+         .filter(|&word| word.trailing_zeros() >= 32)
+         .map(|word| f32::from_bits((word >> 32) as u32))
    }
 
    /// A one-byte enum field.
@@ -1042,6 +1068,19 @@ impl Style {
 
    pub fn shared_string(&self, field: usize, value: SharedString) {
       self.put(field, value);
+   }
+
+   /// The color of a `Some(Background::Solid(hsla))`: tag `0`, a color space
+   /// that is not `None`'s `2`.
+   pub fn solid(&self) -> Option<[f32; 4]> {
+      let field = self.at.background;
+      (field + 0x18 <= self.at.bytes)
+         .then(|| {
+            // SAFETY: `ptr` is a live `StyleRefinement` of `at.bytes` bytes.
+            unsafe { self.ptr.add(field).cast::<[u32; 6]>().read_unaligned() }
+         })
+         .filter(|words| words[0] == 0 && words[1] != 2)
+         .map(|words| std::array::from_fn(|at| f32::from_bits(words[2 + at])))
    }
 
    /// `Some(Background::Solid(hsla))`: tag `0`, the color at `+8`, and zeroed
@@ -1512,8 +1551,7 @@ pub fn hover_background(div: &mut RawDiv, id: &str, color: [f32; 4]) {
 /// A fresh `Div`'s untouched base `StyleRefinement`, for builds that inline
 /// `StyleRefinement::default`. Its unset fields own nothing, so byte copies
 /// of it are independent defaults.
-#[cfg(x86_desktop)]
-fn unset_refinement() -> Option<&'static [u8]> {
+pub fn unset_refinement() -> Option<&'static [u8]> {
    static UNSET: OnceLock<Option<Box<[u8]>>> = OnceLock::new();
    UNSET
       .get_or_init(|| {

@@ -29,6 +29,7 @@ mod discord_pins;
 #[cfg(any(windows, target_os = "linux"))] mod discord_update;
 mod discord_version;
 mod edge_scroll;
+mod elements;
 mod double_click;
 mod emoji;
 #[cfg(x86_desktop)]
@@ -541,6 +542,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("gpui_font", || gpui_font::install(&image, &ix));
    feature("mana_theme", || mana_theme::install(&image, &ix));
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
+   feature("element_rules", || elements::install(&image, &ix));
    feature("window_frames", || frames::install(&ix));
    feature("os_redraw", || Os::install(&image, &ix));
    #[cfg(target_os = "macos")]

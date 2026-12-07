@@ -34,10 +34,6 @@ use crate::gpui::{
 
 type RenderFn = unsafe extern "C" fn(*mut RawAnyElement, usize, usize, usize) -> *mut RawAnyElement;
 
-/// `Option<Display>`'s `None` variant of taffy's `Display { Block, Flex, Grid,
-/// None }`, which lays a hidden view out at no size.
-const DISPLAY_NONE: u8 = 3;
-
 /// One plugin's rows around the views a name matched.
 struct Patch {
    id:      u64,
@@ -310,7 +306,7 @@ fn hide(mut element: RawAnyElement) -> RawAnyElement {
    let Some(mut holder) = gpui::raw_div() else {
       return element;
    };
-   gpui::style_div(&mut holder, |s| s.set(s.at.display, DISPLAY_NONE));
+   gpui::style_div(&mut holder, |s| s.set(s.at.display, gpui::DISPLAY_NONE));
    if !gpui::push_any(&mut holder, &mut element) {
       return element;
    }
