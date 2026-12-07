@@ -32,6 +32,8 @@ pub mod serde_layout;
 #[cfg(desktop_locators)]
 pub mod folder_icon;
 #[cfg(desktop_locators)]
+pub mod elements;
+#[cfg(desktop_locators)]
 pub mod forward;
 #[cfg(desktop_locators)]
 pub mod frames;
@@ -525,6 +527,23 @@ const fn redraw_desktop(ix: &Index<'_>) -> bool {
    use phoenix_hook::image::Format;
    matches!(ix.isa, Isa::X86_64 { .. })
       || matches!((ix.isa, ix.image.format), (Isa::Aarch64, Format::MachO))
+}
+
+/// Where element rules run: the only target their locators are checked on.
+#[cfg(desktop_locators)]
+#[must_use]
+pub const fn elements_target(isa: Isa, format: phoenix_hook::image::Format) -> bool {
+   matches!((isa, format), (Isa::Aarch64, phoenix_hook::image::Format::MachO))
+}
+
+/// `found` as text where element rules run, and a note elsewhere.
+#[cfg(desktop_locators)]
+fn on_elements_target(ix: &Index<'_>, found: impl FnOnce() -> Found<String>) -> Found<String> {
+   if elements_target(ix.isa, ix.image.format) {
+      found()
+   } else {
+      Ok("unsupported desktop target".to_owned())
+   }
 }
 
 pub const LOCATORS: &[Locator] = &[
@@ -1397,6 +1416,35 @@ pub const LOCATORS: &[Locator] = &[
                found.colors_size,
                found.layout,
             ))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "element layout",
+      families: DESKTOP,
+      run:      |ix| {
+         on_elements_target(ix, || {
+            let found = elements::element_layout(ix)?;
+            Ok(format!(
+               "div {}, children {}, id +{:#x}, {:x?}",
+               hookable(ix, found.div_layout)?,
+               hookable(ix, found.children_layout)?,
+               found.element_id,
+               found.id_stack
+            ))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "element styles",
+      families: DESKTOP,
+      run:      |ix| {
+         on_elements_target(ix, || {
+            let gpui = gpui::gpui(ix)?;
+            let layout = gpui_layout::gpui_layouts(ix, &gpui)?;
+            elements::element_styles(ix, &gpui, &layout).map(|found| format!("{found:x?}"))
          })
       },
    },
@@ -2765,13 +2813,34 @@ pub fn entry_moved(image: &Image<'_>, func: usize) -> Found<usize> {
 pub fn stack_arity(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
    let mut highest = None::<usize>;
    crate::index::flow::walk(ix.isa, &framed_steps(func), |_, step, vals| {
-      if let Op::Load { base, offset, .. } = step.op
-         && let crate::index::flow::Val::Stack(at) = vals[usize::from(base)]
-      {
-         highest = highest.max(stack_arg(ix, at + offset));
+      let (base, first, last) = match step.op {
+         Op::Load { base, offset, .. } | Op::VecLoad { base, offset, .. } => (base, offset, offset),
+         Op::LoadPair { base, offset, size, .. } | Op::VecLoadPair { base, offset, size, .. } => {
+            (base, offset, offset + isize::from(size))
+         },
+         _ => return,
+      };
+      if let crate::index::flow::Val::Stack(at) = vals[usize::from(base)] {
+         highest = highest.max(stack_arg(ix, at + first)).max(stack_arg(ix, at + last));
       }
    });
    highest.map(|arg| arg + 1)
+}
+
+/// Whether a hook that passes eight integer arguments on, as the element
+/// rule hooks do, hands `func` all of its own: none read past the eighth,
+/// which arm64 and System V pass on the stack.
+#[cfg(desktop_locators)]
+pub(crate) fn passes_on(ix: &Index<'_>, func: &Func<'_>) -> Found<()> {
+   const PASSED: usize = 8;
+   match stack_arity(ix, func) {
+      Some(arity) if arity > PASSED => {
+         Err(format!(
+            "{func:?} takes {arity} arguments, more than a hook passes on"
+         ))
+      },
+      _ => Ok(()),
+   }
 }
 
 /// `func`'s steps with every move of `sp` in `writeback`, as
