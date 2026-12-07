@@ -111,12 +111,16 @@ pub mod titlebar;
 #[cfg(desktop_locators)]
 pub mod tokio;
 #[cfg(desktop_locators)]
+mod trace;
+#[cfg(desktop_locators)]
 pub mod wheel;
 
 #[cfg(desktop_locators)]
 pub mod gpui;
 #[cfg(desktop_locators)]
 pub mod gpui_layout;
+#[cfg(desktop_locators)]
+pub mod line;
 #[cfg(desktop_locators)]
 pub mod mana_theme;
 #[cfg(desktop_locators)]
@@ -1465,6 +1469,17 @@ pub const LOCATORS: &[Locator] = &[
                hookable(ix, found.quad)?,
                found.subject
             ))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "element labels",
+      families: DESKTOP,
+      run:      |ix| {
+         on_elements_target(ix, || {
+            let found = paint::text_layout(ix, &paint::paints(ix)?)?;
+            Ok(format!("layout_line {}, {found:x?}", hookable(ix, found.line_layout)?))
          })
       },
    },

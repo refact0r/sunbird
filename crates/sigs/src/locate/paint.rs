@@ -11,9 +11,20 @@ use crate::{
       Op,
       Reg,
       Step,
+      Value,
       flow,
    },
-   locate::kept,
+   locate::{
+      kept,
+      line::{
+         FontShape,
+         LineShape,
+         font_shape,
+         line_shape,
+      },
+      selectable::holders,
+   },
+   only,
 };
 
 /// What [`paints`] finds. Each is `(window, ...)`, with the pointer a rule
@@ -31,6 +42,24 @@ pub struct Paints {
    /// The argument register holding the color, the corner radii, the color
    /// and the quad, in the order of the functions above.
    pub subject: [Reg; 4],
+}
+
+/// Where the text of a rectangle a rule adds is shaped, the way Discord
+/// shapes a line: in the window's line cache, in a font the app's text system
+/// looked up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TextLayout {
+   /// `LineLayoutCache::layout_line::<&str>(cache, text, len, runs, runs_len,
+   /// force_width, font_size) -> Arc<LineLayout>`.
+   pub line_layout:        usize,
+   /// Where the cache counts who borrows it.
+   pub cache_borrow:       usize,
+   /// `Window`'s `Arc<WindowTextSystem>`, which starts with the line cache.
+   pub window_text_system: usize,
+   /// The `WindowTextSystem`'s `Arc<TextSystem>`, where fonts are looked up.
+   pub text_system:        usize,
+   pub line:               LineShape,
+   pub font:               FontShape,
 }
 
 /// `gpui::PaintQuad`, which `paint_quad` reads through its pointer.
@@ -164,6 +193,109 @@ fn reads(ix: &Index<'_>, steps: &[Step], arg: Reg) -> (u16, bool) {
       }
    });
    (within, past)
+}
+
+/// Locates [`TextLayout`].
+///
+/// `paint_glyph` keeps the window and goes from it to the app's text system
+/// in two loads, the first the window's own, and hands what that `Arc` holds
+/// to the next function it calls. The line cache's `layout_line`
+/// is the `line_layout.rs` function that keeps six arguments, the text
+/// coming as a pointer and a length, and borrows its cache: loads the count,
+/// checks it against `isize::MAX` and stores it back one more.
+pub fn text_layout(ix: &Index<'_>, paints: &Paints) -> Found<TextLayout> {
+   const HEAD: usize = 24;
+   let glyph = ix.func(paints.glyph)?;
+   let steps = glyph.steps();
+   let window = ix.isa.arg(0).ok_or("no first argument register")?;
+   let mut chains = Vec::new();
+   for (at, own, first) in words(ix, &steps, window) {
+      let rest = &steps[at..];
+      chains.extend(
+         words(ix, rest, own)
+            .into_iter()
+            .filter(|&(at, arc, _)| hands_contents(&rest[at..], arc))
+            .map(|(.., second)| (first, second)),
+      );
+   }
+   let (window_text_system, text_system) = only(chains, "paint_glyph's text system")?;
+   let layouts = ix
+      .source("text_system/line_layout.rs")
+      .iter()
+      .filter(|func| (1..6).all(|arg| kept(ix, func, arg, HEAD).is_some()))
+      .filter_map(|func| {
+         let cache = kept(ix, func, 0, HEAD)?;
+         let borrow = only(borrows(&func.head(2 * HEAD), cache), "line cache borrow").ok()?;
+         Some((func.start, borrow))
+      })
+      .collect::<Vec<_>>();
+   let (line_layout, cache_borrow) = crate::one("layout_line", &layouts)?;
+   Ok(TextLayout {
+      line_layout,
+      cache_borrow,
+      window_text_system,
+      text_system,
+      line: line_shape(ix, paints)?,
+      font: font_shape(ix, line_layout)?,
+   })
+}
+
+/// The words `steps` load through `base` or a register holding it: the step
+/// after the load, the register loaded and the word's offset.
+fn words(ix: &Index<'_>, steps: &[Step], base: Reg) -> Vec<(usize, Reg, usize)> {
+   let held = holders(ix.isa, steps, base);
+   (1..)
+      .zip(steps.iter().zip(held))
+      .filter_map(|(next, (step, held))| {
+         match step.op {
+            Op::Load {
+               reg,
+               base,
+               offset,
+               size: 8,
+            } if held & 1 << base != 0 => Some((next, reg, usize::try_from(offset).ok()?)),
+            _ => None,
+         }
+      })
+      .collect()
+}
+
+/// Whether `steps` take the address of what `arc` holds, past its two counts,
+/// before their next call, and that is a direct one.
+fn hands_contents(steps: &[Step], arc: Reg) -> bool {
+   let call = steps.iter().position(flow::calls);
+   call.is_some_and(|call| {
+      matches!(steps[call].op, Op::Call(_))
+         && steps[..call]
+            .iter()
+            .any(|step| matches!(step.op, Op::Offset { base, offset: 16, .. } if base == arc))
+   })
+}
+
+/// Where `steps` borrow a `RefCell` through `cell`: the count loaded, checked
+/// against `isize::MAX` and stored back one more.
+fn borrows(steps: &[Step], cell: Reg) -> Vec<usize> {
+   const MOST: u64 = i64::MAX.cast_unsigned();
+   steps
+      .windows(8)
+      .filter_map(|window| {
+         let Op::Load { reg, base, offset, size: 8 } = window[0].op else {
+            return None;
+         };
+         let rest = || window[1..].iter().map(|step| step.op);
+         let checked = rest().any(|op| matches!(op, Op::Imm { value: MOST, .. }));
+         let more = rest().find_map(|op| {
+            match op {
+               Op::Offset { reg: more, base: from, offset: 1 } if from == reg => Some(more),
+               _ => None,
+            }
+         })?;
+         let back = Op::Store { value: Value::Reg(more), base, offset, size: 8 };
+         (base == cell && checked && rest().any(|op| op == back))
+            .then(|| usize::try_from(offset).ok())
+            .flatten()
+      })
+      .collect()
 }
 
 /// The functions that call what `insert` calls, in its order, when it calls
