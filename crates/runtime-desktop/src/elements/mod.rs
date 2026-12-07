@@ -99,6 +99,7 @@ use phoenix_sigs::{
          Paints,
          TextLayout,
       },
+      svg::SvgLayout,
    },
 };
 use phoenix_themes::{
@@ -128,6 +129,7 @@ struct Found {
    /// `None` where labels are off.
    text:   Option<TextLayout>,
    nodes:  NodeLayout,
+   svg:    SvgLayout,
    names:  path::Names,
 }
 
@@ -201,6 +203,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          paints: crate::located::ELEMENT_PAINTS.get(ix)?,
          text:   crate::located::ELEMENT_LABELS.get(ix).map_err(|why| label::stop(&why)).ok(),
          nodes:  crate::located::ELEMENT_NODES.get(ix)?,
+         svg:    crate::located::ELEMENT_SVG.get(ix)?,
          names:  path::Names::new((fade.element_id_tag, fade.element_id_str), image),
       })
    })();
@@ -216,6 +219,7 @@ fn attach(image: &Image<'static>, found: &Found) -> Result<(), String> {
       (&layout::DIV, found.layout.div_layout),
       (&layout::CHILDREN, found.layout.children_layout),
       (&layout::NODE, found.nodes.request),
+      (&layout::SVG, found.svg.layout),
       (glyph, found.paints.glyph),
       (picture, found.paints.image),
       (svg, found.paints.svg),
@@ -527,7 +531,8 @@ impl Deref for InEffect {
 /// Whether `sheet` has rules applied as an element is laid out, which the
 /// layout hooks need to follow the path.
 fn lays_out(sheet: &Sheet) -> bool {
-   sheet.index.has_containers() || sheet.index.any_ending_in(Target::Node)
+   let ending = |target| sheet.index.any_ending_in(target);
+   sheet.index.has_containers() || ending(Target::Node) || ending(Target::Svg)
 }
 
 /// What `background-tint: by` makes of Discord's solid color `under`.

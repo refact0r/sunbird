@@ -1,7 +1,8 @@
 //! Container rules, written into each `Div`'s style as its layout begins,
-//! and the children's layout, which gives each child its place. `node` rules
-//! are written into the finished style any other element hands the layout
-//! engine while a `Div` lays it out as one of its children.
+//! and the children's layout, which gives each child its place. `svg` rules
+//! are written into an `Svg`'s style as its layout begins, and `node` rules
+//! into the finished style any other element hands the layout engine, each
+//! while a `Div` lays it out as one of its children.
 
 use std::{
    cell::{
@@ -66,6 +67,7 @@ use crate::{
 pub static DIV: Hook = hook!("div layout", lay_out_div);
 pub static CHILDREN: Hook = hook!("children layout", lay_out_children);
 pub static NODE: Hook = hook!("layout request", request_layout);
+pub static SVG: Hook = hook!("svg layout", lay_out_svg);
 
 thread_local! {
    /// The window the outermost `Div` on this thread is being laid out in, 0
@@ -86,6 +88,45 @@ unsafe fn request_layout(call: Call) -> usize {
    guard("styling a layout node", || unsafe { style_node(call.x[1]) });
    // SAFETY: the caller's call.
    unsafe { NODE.pass(&call) }
+}
+
+/// `(window, global_id, app, svg)`.
+///
+/// # Safety
+/// `call` is Discord's, of `Svg`'s layout.
+unsafe fn lay_out_svg(call: Call) -> usize {
+   // SAFETY: the window and the `Svg` being laid out.
+   guard("styling an svg", || unsafe { style_svg(call.x[0], call.x[3]) });
+   // SAFETY: the caller's call.
+   unsafe { SVG.pass(&call) }
+}
+
+/// Writes the `svg` rules that match an `Svg` into its base style.
+///
+/// # Safety
+/// `window` is the window laying out `svg`.
+unsafe fn style_svg(window: usize, svg: usize) {
+   let wanted = |sheet: &Sheet| sheet.index.any_ending_in(Target::Svg);
+   let (Some(sheet), Some(found)) = (sheet(wanted), FOUND.get()) else {
+      return;
+   };
+   // SAFETY: the caller's window.
+   let Some(stack) = (unsafe { found.stack(window) }).filter(|_| svg != 0) else {
+      return;
+   };
+   let base = LazyCell::new(|| {
+      // SAFETY: the `Svg`'s boxed base style, where `svg_layout` found it.
+      let boxed =
+         unsafe { (svg as *const u8).add(found.svg.style_box).cast::<*mut u8>().read_unaligned() };
+      // SAFETY: as read there.
+      unsafe { Boxed::open(boxed, found) }
+   });
+   let (zoom, measured) = (zoom(), measured());
+   leaf(&sheet, stack, Target::Svg, |rule| {
+      if let Some(base) = &*base {
+         write(base, &rule.props, zoom, &measured);
+      }
+   });
 }
 
 /// Runs `apply` for each rule of `sheet` ending in `target` that matches a
@@ -704,7 +745,7 @@ mod tests {
          d: [9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0],
       };
       FRAMES.set(vec![Frame::default()]);
-      for hook in [&DIV, &CHILDREN, &NODE].into_iter().chain(&HOOKS) {
+      for hook in [&DIV, &CHILDREN, &NODE, &SVG].into_iter().chain(&HOOKS) {
          let _ = hook.original.set(original);
          // SAFETY: the test's own original, which reads nothing.
          let answer = unsafe {

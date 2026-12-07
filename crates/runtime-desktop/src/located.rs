@@ -312,6 +312,9 @@ pub static ELEMENT_STYLES: Locator<locate::elements::ElementStyles> =
    });
 pub static ELEMENT_NODES: Locator<locate::elements::NodeLayout> =
    Locator::new("elements::node_layout", |ix| locate::elements::node_layout(ix));
+pub static ELEMENT_SVG: Locator<locate::svg::SvgLayout> = Locator::new("svg::svg_layout", |ix| {
+   locate::svg::svg_layout(ix, &locate::svg::svg_builders(ix)?)
+});
 pub static ELEMENT_PAINTS: Locator<locate::paint::Paints> =
    Locator::new("paint::paints", |ix| locate::paint::paints(ix));
 pub static ELEMENT_LABELS: Locator<locate::paint::TextLayout> =
