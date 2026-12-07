@@ -86,7 +86,7 @@ Lengths are pixels at 100% zoom: Discord multiplies its own sizes by its zoom, a
 
 | CSS | Read | |
 |---|---|---|
-| `@font-face { font-family: "Figtree"; src: url("fonts/Figtree.ttf"); }` | yes | a font file in the themes folder, for Discord's process only (macOS); the name is a family the file holds, or the face is left out with a warning naming what it holds |
+| `@font-face { font-family: "Figtree"; src: url("fonts/Figtree.ttf"); }` | yes | a font file in the themes folder, for Discord's process only (macOS); the name is a family the file holds, or the face is left out with a warning naming what it holds; a file over 64 MiB is left out too |
 | `@font-face { font-family: "gg sans"; src: url("fonts/Figtree.ttf"); }` | yes | one of Discord's families named for a file of one family stands for it |
 | `@font-face { font-family: "X"; src: local("Y"); font-weight: 700; }` | no | that descriptor is left out and the face kept: the font's own weights and styles are used |
 | `@font-face { font-family: "gg sans"; src: local("Figtree"); }` | yes | Discord's main or code family (`gg sans`, `ABC Ginto…`, `gg sans mono`) stands for another; a plugin's fonts win |

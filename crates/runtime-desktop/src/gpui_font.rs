@@ -4,15 +4,18 @@
 //! before its caches, a `gg sans` or `ABC Ginto` family becomes the main font
 //! and `gg sans mono` the code font, so a change shows once text is laid out
 //! again. Families the system can't find fall back to its UI font, as GPUI
-//! does for any font.
+//! does for any font. A plugin's fonts win over the active theme's
+//! `@font-face`s.
 
 use std::sync::{
    PoisonError,
    RwLock,
 };
 
-/// The main and code families, empty for Discord's own.
+/// The main and code families, empty for Discord's own: a plugin's, then
+/// the active theme's.
 static FONTS: RwLock<(&'static str, &'static str)> = RwLock::new(("", ""));
+static THEME: RwLock<(&'static str, &'static str)> = RwLock::new(("", ""));
 
 /// Sets both families, `""` keeping Discord's.
 pub fn set(main: &str, mono: &str) {
@@ -23,6 +26,59 @@ pub fn set(main: &str, mono: &str) {
 
 pub fn clear() {
    set("", "");
+}
+
+/// The families a theme's `@font-face`s make Discord's stand for, as `(name,
+/// family)`: the first face for the main family and the first for the code
+/// family decide. Names that are none of Discord's families are left out.
+pub fn set_theme<'a>(faces: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<&'a str> {
+   let mut theme = ("", "");
+   let mut unknown = Vec::new();
+   for (name, family) in faces {
+      let slot = match hook::Role::of(name) {
+         Some(hook::Role::Main) => &mut theme.0,
+         Some(hook::Role::Mono) => &mut theme.1,
+         None => {
+            unknown.push(name);
+            continue;
+         },
+      };
+      if slot.is_empty() {
+         *slot = crate::gpui::intern_str(family.trim());
+      }
+   }
+   *THEME.write().unwrap_or_else(PoisonError::into_inner) = theme;
+   unknown
+}
+
+/// Whether `family` is one of Discord's, which a theme's face can make stand
+/// for another.
+pub fn is_discords(family: &str) -> bool {
+   hook::Role::of(family).is_some()
+}
+
+/// The main and code families the active theme's `@font-face`s give.
+#[cfg(all(test, target_os = "macos"))]
+pub fn theme() -> (&'static str, &'static str) {
+   *THEME.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The largest font file registered. Noto Sans CJK, a collection of every CJK
+/// language, is about 20 MB.
+const LARGEST: u64 = 64 << 20;
+
+/// Makes the fonts in a file available to this process: the families in it.
+pub fn register(path: &std::path::Path) -> Result<Vec<String>, String> {
+   let bytes = std::fs::metadata(path)
+      .map_err(|err| format!("{}: {err}", path.display()))?
+      .len();
+   if bytes > LARGEST {
+      return Err(format!("{}: larger than {} MiB", path.display(), LARGEST >> 20));
+   }
+   #[cfg(target_os = "macos")]
+   return coretext::register(path);
+   #[cfg(not(target_os = "macos"))]
+   Err(format!("{}: font files are registered on macOS only", path.display()))
 }
 
 pub fn is_supported() -> bool {
@@ -326,9 +382,18 @@ mod coretext {
 
    const UTF8: u32 = 0x0800_0100;
 
+   /// `kCTFontManagerScopeProcess`.
+   const SCOPE_PROCESS: u32 = 1;
+   /// `kCTFontManagerErrorAlreadyRegistered`: the family is there all the same.
+   const ALREADY_REGISTERED: isize = 105;
+
    #[link(name = "CoreText", kind = "framework")]
    unsafe extern "C" {
       fn CTFontManagerCopyAvailableFontFamilyNames() -> CfRef;
+      fn CTFontManagerRegisterFontsForURL(url: CfRef, scope: u32, error: *mut CfRef) -> u8;
+      fn CTFontManagerCreateFontDescriptorsFromURL(url: CfRef) -> CfRef;
+      fn CTFontDescriptorCopyAttribute(descriptor: CfRef, attribute: CfRef) -> CfRef;
+      static kCTFontFamilyNameAttribute: CfRef;
    }
 
    #[link(name = "CoreFoundation", kind = "framework")]
@@ -339,6 +404,60 @@ mod coretext {
       fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
       fn CFStringGetCString(string: CfRef, buf: *mut c_char, size: isize, encoding: u32) -> u8;
       fn CFRelease(object: CfRef);
+      fn CFErrorGetCode(error: CfRef) -> isize;
+      fn CFURLCreateFromFileSystemRepresentation(
+         allocator: CfRef,
+         path: *const u8,
+         len: isize,
+         directory: u8,
+      ) -> CfRef;
+   }
+
+   /// Registers a font file for this process only, as a theme brings it: the
+   /// families in it.
+   pub(super) fn register(path: &std::path::Path) -> Result<Vec<String>, String> {
+      use std::os::unix::ffi::OsStrExt;
+
+      let bytes = path.as_os_str().as_bytes();
+      let len = isize::try_from(bytes.len()).map_err(|err| err.to_string())?;
+      // SAFETY: `bytes` is the path's own bytes for the call; the URL and
+      // any error are released once read.
+      unsafe {
+         let url =
+            CFURLCreateFromFileSystemRepresentation(std::ptr::null(), bytes.as_ptr(), len, 0);
+         if url.is_null() {
+            return Err(format!("{}: not a file URL", path.display()));
+         }
+         let mut families = Vec::<String>::new();
+         let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url);
+         if !descriptors.is_null() {
+            for index in 0..CFArrayGetCount(descriptors) {
+               let descriptor = CFArrayGetValueAtIndex(descriptors, index);
+               let name = CTFontDescriptorCopyAttribute(descriptor, kCTFontFamilyNameAttribute);
+               if name.is_null() {
+                  continue;
+               }
+               if let Some(family) = text(name)
+                  && !families.contains(&family)
+               {
+                  families.push(family);
+               }
+               CFRelease(name);
+            }
+            CFRelease(descriptors);
+         }
+         let mut error = std::ptr::null();
+         let mut done = CTFontManagerRegisterFontsForURL(url, SCOPE_PROCESS, &raw mut error) != 0;
+         CFRelease(url);
+         if !error.is_null() {
+            done |= CFErrorGetCode(error) == ALREADY_REGISTERED;
+            CFRelease(error);
+         }
+         if !done {
+            return Err(format!("{}: CoreText did not register it", path.display()));
+         }
+         Ok(families)
+      }
    }
 
    /// # Safety
@@ -476,7 +595,10 @@ mod hook {
    use phoenix_hook::image::Image;
    use phoenix_sigs::locate;
 
-   use super::FONTS;
+   use super::{
+      FONTS,
+      THEME,
+   };
    use crate::gpui::SharedString;
 
    /// `TextSystem::resolve_font(&self, &Font) -> FontId`.
@@ -485,13 +607,13 @@ mod hook {
    static ORIGINAL: OnceLock<ResolveFn> = OnceLock::new();
 
    #[derive(Clone, Copy)]
-   enum Role {
+   pub(super) enum Role {
       Main,
       Mono,
    }
 
    impl Role {
-      fn of(family: &str) -> Option<Self> {
+      pub(super) fn of(family: &str) -> Option<Self> {
          if family.starts_with("gg sans mono") {
             Some(Self::Mono)
          } else if family.starts_with("gg sans") || family.starts_with("ABC Ginto") {
@@ -559,7 +681,10 @@ mod hook {
 
    /// `resolve_font(self, font)`: rewrites `font.family`, its first field.
    extern "C" fn on_resolve_font(system: *const u8, family: *mut SharedString) -> usize {
-      let fonts = *FONTS.read().unwrap_or_else(PoisonError::into_inner);
+      let plugin = *FONTS.read().unwrap_or_else(PoisonError::into_inner);
+      let theme = *THEME.read().unwrap_or_else(PoisonError::into_inner);
+      let either = |plugin: &'static str, theme| if plugin.is_empty() { theme } else { plugin };
+      let fonts = (either(plugin.0, theme.0), either(plugin.1, theme.1));
       // A panic must not unwind into the text system.
       let _ = std::panic::catch_unwind(|| {
          if fonts == ("", "") || family.is_null() {
@@ -585,5 +710,18 @@ mod hook {
       let original = *ORIGINAL.wait();
       // SAFETY: the trampoline runs the original with Discord's arguments.
       unsafe { original(system, family) }
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   #[test]
+   fn a_font_file_over_the_cap_is_refused() {
+      let path = std::env::temp_dir().join(format!("sunbird-large-font-{}", std::process::id()));
+      let file = std::fs::File::create(&path).expect("font file");
+      file.set_len(super::LARGEST + 1).expect("sparse file");
+      let refused = super::register(&path).expect_err("over the cap");
+      assert!(refused.ends_with("larger than 64 MiB"), "{refused}");
+      let _ = std::fs::remove_file(&path);
    }
 }

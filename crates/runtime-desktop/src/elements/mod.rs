@@ -6,9 +6,10 @@
 //! passes its call straight on.
 //!
 //! `mana_theme` publishes the active theme's rules here with its tokens, from
-//! whatever thread applied the theme. The UI thread's theme flush puts the
-//! newest in effect for Discord's mode. Layout and painting run on that thread
-//! too, so the hooks read the rules in effect without a lock.
+//! whatever thread applied the theme, with the font files they bring
+//! registered. The UI thread's theme flush puts the newest in effect for
+//! Discord's mode. Layout and painting run on that thread too, so the hooks
+//! read the rules in effect without a lock.
 //!
 //! If anything of element rules fails, a locator, a hook or a panic inside
 //! one, they are off for the rest of the run: every hook passes its calls on,
@@ -55,12 +56,16 @@ mod path;
 
 use std::{
    cell::RefCell,
+   fs,
    ops::Deref,
    panic::{
       self,
       AssertUnwindSafe,
    },
-   path::Path,
+   path::{
+      Path,
+      PathBuf,
+   },
    rc::Rc,
    sync::{
       Arc,
@@ -94,7 +99,9 @@ use phoenix_themes::{
    ThemeMode,
    elements::{
       Elements,
+      Face,
       Sheet,
+      Src,
       props::Measures,
    },
 };
@@ -130,9 +137,11 @@ static FOUND: OnceLock<Found> = OnceLock::new();
 /// Why element rules are off for this run.
 static OFF: Mutex<Option<String>> = Mutex::new(None);
 static PUBLISHED: Mutex<Published> = Mutex::new(Published {
-   read:     None,
-   elements: None,
-   new:      false,
+   read:       None,
+   elements:   None,
+   fonts:      Vec::new(),
+   registered: Vec::new(),
+   new:        false,
 });
 /// Discord's zoom, as `f32` bits.
 static ZOOM: AtomicU32 = AtomicU32::new(0x3F80_0000);
@@ -142,14 +151,20 @@ static ZOOMED: AtomicBool = AtomicBool::new(false);
 static MEASURED: [AtomicU32; Measures::MOST] =
    [const { AtomicU32::new(0x7FC0_0000) }; Measures::MOST];
 
-/// The newest rules `apply` was given.
+/// The newest rules `apply` was given, and the font files they bring.
 struct Published {
    /// As read, problems and all, though it holds no rule.
-   read:     Option<Arc<Elements>>,
-   elements: Option<Arc<Elements>>,
+   read:       Option<Arc<Elements>>,
+   elements:   Option<Arc<Elements>>,
+   fonts:      Fonts,
+   /// Each font file registered this run, with the families in it.
+   registered: Vec<(PathBuf, Vec<String>)>,
    /// Not yet taken by a flush.
-   new:      bool,
+   new:        bool,
 }
+
+/// Each `url()` of the faces whose file registered, with the families in it.
+type Fonts = Vec<(String, Vec<String>)>;
 
 thread_local! {
    /// The rules in effect, on the UI thread.
@@ -234,7 +249,7 @@ fn guard(what: &str, work: impl FnOnce()) {
 /// Publishes `elements`, the rules of the active theme `file`, for the next
 /// flush, and reports what reading them left out, rules or none.
 pub fn apply(elements: Option<&Arc<Elements>>, file: &str, home: Option<&Path>) {
-   let mut published = PUBLISHED.lock().unwrap_or_else(PoisonError::into_inner);
+   let published = &mut *PUBLISHED.lock().unwrap_or_else(PoisonError::into_inner);
    if published.read.as_ref() == elements {
       return;
    }
@@ -250,7 +265,47 @@ pub fn apply(elements: Option<&Arc<Elements>>, file: &str, home: Option<&Path>) 
       ZOOM.store(zoom.to_bits(), Ordering::Relaxed);
    }
    published.elements = elements.cloned();
+   published.fonts = elements
+      .map_or_default(|elements| fonts(&elements.faces, file, home, &mut published.registered));
    published.new = true;
+}
+
+/// Registers the font files of `faces`, those inside the themes folder, that
+/// are not in `registered` yet. None is unregistered: Discord keeps the fonts
+/// it looked up, and may look for their family again.
+fn fonts(
+   faces: &[Face],
+   file: &str,
+   home: Option<&Path>,
+   registered: &mut Vec<(PathBuf, Vec<String>)>,
+) -> Fonts {
+   let themes = home.map(|home| home.join("themes"));
+   let contained = |url: &str| {
+      let themes = themes.as_deref()?;
+      let path = fs::canonicalize(themes.join(url)).ok()?;
+      path.starts_with(fs::canonicalize(themes).ok()?).then_some(path)
+   };
+   let mut families = |url: &str| {
+      let path = contained(url).ok_or_else(|| format!("no font file {url} in the themes folder"))?;
+      if let Some((_, families)) = registered.iter().find(|(known, _)| *known == path) {
+         return Ok(families.clone());
+      }
+      let families = crate::gpui_font::register(&path)?;
+      registered.push((path, families.clone()));
+      Ok::<_, String>(families)
+   };
+   faces
+      .iter()
+      .filter_map(|face| {
+         let Src::Url(url) = &face.src else {
+            return None;
+         };
+         families(url)
+            .inspect_err(|err| log::warn!("element rules: {file}: line {}: {err}", face.line))
+            .ok()
+            .map(|families| (url.clone(), families))
+      })
+      .collect()
 }
 
 /// Follows Discord's zoom while a theme has element rules: whether it changed.
@@ -277,19 +332,21 @@ pub fn flush(mode: ThemeMode) -> bool {
 /// What the flush keeps from one to the next.
 #[derive(Default)]
 struct Flushed {
-   elements: Option<Arc<Elements>>,
+   elements:   Option<Arc<Elements>>,
+   fonts:      Fonts,
    /// What the last flush put in effect, which `off` may have taken since.
-   showing:  Option<(Arc<Elements>, ThemeMode)>,
+   showing:    Option<(Arc<Elements>, ThemeMode)>,
 }
 
 impl Flushed {
    fn flush(&mut self, mode: ThemeMode) -> bool {
       let taken = {
          let mut published = PUBLISHED.lock().unwrap_or_else(PoisonError::into_inner);
-         std::mem::take(&mut published.new).then(|| published.elements.clone())
+         std::mem::take(&mut published.new)
+            .then(|| (published.elements.clone(), published.fonts.clone()))
       };
-      if let Some(elements) = taken {
-         self.elements = elements;
+      if let Some((elements, fonts)) = taken {
+         (self.elements, self.fonts) = (elements, fonts);
       }
       let why = OFF.lock().unwrap_or_else(PoisonError::into_inner).clone();
       if let (Some(why), Some(_)) = (&why, &self.elements) {
@@ -304,6 +361,7 @@ impl Flushed {
       if same && !ZOOMED.swap(false, Ordering::AcqRel) {
          return false;
       }
+      self.fonts(showing.as_deref());
       for width in &MEASURED {
          width.store(f32::NAN.to_bits(), Ordering::Relaxed);
       }
@@ -311,6 +369,43 @@ impl Flushed {
       self.showing = showing.clone().map(|elements| (elements, mode));
       IN_EFFECT.set(showing.map(|elements| Rc::new(InEffect { elements, mode })));
       repaint
+   }
+
+   /// Makes Discord's families stand for those the faces of `elements` name: a
+   /// `local()` family, or the one family in a `url()`'s file. A `url()` face
+   /// named for its file's own family only registers it. Without `elements`,
+   /// Discord's families are their own.
+   fn fonts(&self, elements: Option<&Elements>) {
+      let Some(elements) = elements else {
+         crate::gpui_font::set_theme([]);
+         return;
+      };
+      let in_file = |url: &str| {
+         self.fonts.iter().find(|(known, _)| known == url).map(|(_, families)| families)
+      };
+      let named = elements.faces.iter().filter_map(|face| {
+         let family = match &face.src {
+            Src::Local(family) => family,
+            Src::Url(url) => {
+               let families = in_file(url)?;
+               if families.contains(&face.family) {
+                  return None;
+               }
+               match families.as_slice() {
+                  [only] if crate::gpui_font::is_discords(&face.family) => only,
+                  _ => {
+                     let holds = families.join(", ");
+                     log::warn!("element rules: line {}: {url} holds {holds}, not {}", face.line, face.family);
+                     return None;
+                  },
+               }
+            },
+         };
+         (*family != face.family).then_some((face.family.as_str(), family.as_str()))
+      });
+      for name in crate::gpui_font::set_theme(named) {
+         log::warn!("element rules: @font-face for {name}: only Discord's families take another");
+      }
    }
 }
 
@@ -371,8 +466,8 @@ impl Hook {
 
 /// The rules of the mode in effect.
 struct InEffect {
-   elements: Arc<Elements>,
-   mode:     ThemeMode,
+   elements:   Arc<Elements>,
+   mode:       ThemeMode,
 }
 
 impl Deref for InEffect {
@@ -474,9 +569,11 @@ mod tests {
    fn reset() {
       *OFF.lock().unwrap_or_else(PoisonError::into_inner) = None;
       *PUBLISHED.lock().unwrap_or_else(PoisonError::into_inner) = Published {
-         read:     None,
-         elements: None,
-         new:      true,
+         read:       None,
+         elements:   None,
+         fonts:      Vec::new(),
+         registered: Vec::new(),
+         new:        true,
       };
       flush(ThemeMode::Dark);
    }
@@ -542,6 +639,27 @@ mod tests {
       }
       reset_for_test();
       reset();
+      let _ = std::fs::remove_dir_all(&home);
+   }
+
+   /// A url face's name stands for the family in its file, so a theme can
+   /// make `gg sans` a font it brings.
+   #[cfg(target_os = "macos")]
+   #[test]
+   fn a_url_face_makes_its_name_the_family_in_its_file() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset();
+      let home = std::env::temp_dir().join(format!("sunbird-font-test-{}", std::process::id()));
+      std::fs::create_dir_all(home.join("themes/fonts")).expect("fonts folder");
+      std::fs::copy("/System/Library/Fonts/Geneva.ttf", home.join("themes/fonts/g.ttf"))
+         .expect("a font file");
+      let css = "@font-face { font-family: \"gg sans\"; src: url(\"fonts/g.ttf\"); }";
+      let elements = Arc::new(ThemeSpec::parse_css(css).elements);
+      apply(Some(&elements), "t", Some(&home));
+      flush(ThemeMode::Dark);
+      assert_eq!(crate::gpui_font::theme().0, "Geneva");
+      reset();
+      assert_eq!(crate::gpui_font::theme().0, "");
       let _ = std::fs::remove_dir_all(&home);
    }
 
