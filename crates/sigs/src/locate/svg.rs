@@ -4,10 +4,12 @@
 use crate::{
    Found,
    index::{
+      Func,
       Index,
       Op,
       flow,
    },
+   locate::kept,
    one,
 };
 
@@ -173,4 +175,45 @@ pub fn asset_load(ix: &Index<'_>) -> Found<usize> {
          .any(|step| matches!(step.op, Op::Branch(_)))
    });
    Ok(loaders.one("asset loader")?.start)
+}
+
+/// What [`svg_layout`] finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SvgLayout {
+   /// `Svg`'s layout: `(window, global_id, app, svg)`, run with the `Svg`'s
+   /// own ID on the window's stack and before its style is read.
+   pub layout:    usize,
+   /// [`SvgBuilders::style_box`].
+   pub style_box: usize,
+}
+
+/// Locates [`SvgLayout`].
+///
+/// `Svg`'s `request_layout` takes the address of the phase byte after the
+/// `Svg` (`SvgBuilders::size` in) and clears it, then calls, through an
+/// outlined thunk that reorders the arguments, this `window.rs` function,
+/// which keeps the window and the `Svg`. Another element of the same size
+/// calls it too.
+pub fn svg_layout(ix: &Index<'_>, svg: &SvgBuilders) -> Found<SvgLayout> {
+   const HEAD: usize = 24;
+   let this = ix.isa.arg(0).ok_or("no first argument register")?;
+   let size = isize::try_from(svg.size).map_err(|err| err.to_string())?;
+   let requests = ix.heads(HEAD, |head| {
+      head.iter().any(|step| matches!(step.op, Op::Offset { base, offset, .. } if base == this && offset == size))
+         && head.iter().any(|step| {
+            matches!(step.op, Op::Store { base, offset, size: 1, .. } if base == this && offset == size)
+         })
+   });
+   let window = ix.source("src/window.rs");
+   let mut found = requests
+      .iter()
+      .flat_map(Func::calls)
+      .filter(|&call| window.iter().any(|func| func.start == call && kept(ix, func, 3, HEAD).is_some()))
+      .collect::<Vec<_>>();
+   found.sort_unstable();
+   found.dedup();
+   Ok(SvgLayout {
+      layout:    one("Svg's layout", &found)?,
+      style_box: svg.style_box,
+   })
 }

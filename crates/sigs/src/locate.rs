@@ -1496,6 +1496,17 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "element svg",
+      families: DESKTOP,
+      run:      |ix| {
+         on_elements_target(ix, || {
+            let found = svg::svg_layout(ix, &svg::svg_builders(ix)?)?;
+            Ok(format!("{}, style box +{:#x}", hookable(ix, found.layout)?, found.style_box))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "scene draw",
       families: DESKTOP,
       run:      |ix| {
