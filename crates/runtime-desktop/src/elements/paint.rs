@@ -6,21 +6,36 @@
 //!
 //! The window's ID stack is as valid while painting as during layout, so a
 //! selector is matched against the names on it.
+//!
+//! `::before` and `::after` are rectangles of the theme's own, painted with
+//! an element's background through the same `paint_quad`, under it or over
+//! it; one with text is painted over the element's border, which Discord
+//! paints after the element's content, and its text through `paint_glyph`.
 
-use std::cell::{
-   Cell,
-   LazyCell,
-   RefCell,
+use std::{
+   cell::{
+      Cell,
+      LazyCell,
+      RefCell,
+   },
+   rc::Rc,
+   sync::atomic::{
+      AtomicU64,
+      Ordering,
+   },
 };
 
 use phoenix_sigs::locate::paint::quad;
 use phoenix_themes::elements::{
    Sheet,
    props::{
+      Axis,
       Edges,
       Len,
       Prop,
+      Sizes,
    },
+   rules::Rule,
    selector::{
       Level,
       NameSet,
@@ -34,6 +49,12 @@ use crate::{
       FOUND,
       Hook,
       guard,
+      label::{
+         self,
+         Glyph,
+         Label,
+         Shaped,
+      },
       measured,
       path::{
          DEEPEST,
@@ -77,6 +98,20 @@ struct Memo {
    sheet: u64,
    stack: Vec<u8>,
    rules: Vec<u32>,
+   /// Per entry of the stack, the bounds of the background a rectangle was
+   /// last added to this frame, and whether its text has been painted.
+   hosts: Vec<Option<(Floats, bool)>>,
+   /// The entry of the last name on the stack, whose element is the host.
+   level: usize,
+   frame: u64,
+}
+
+/// Counts the layouts that begin a frame: what was added to an element in
+/// the last one is forgotten.
+static FRAME: AtomicU64 = AtomicU64::new(0);
+
+pub fn new_frame() {
+   FRAME.fetch_add(1, Ordering::Relaxed);
 }
 
 /// # Safety
@@ -93,12 +128,16 @@ unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
 /// # Safety
 /// `x` are the arguments of the hooked paint function `kind`.
 unsafe fn repaint(kind: usize, x: &mut [usize; 8]) {
-   let wanted = |sheet: &Sheet| sheet.index.any_ending_in(ENDINGS[kind]);
+   let window = x[0];
+   let wanted = |sheet: &Sheet| {
+      let ending = |target| sheet.index.any_ending_in(target);
+      ending(ENDINGS[kind]) || kind == QUAD && (ending(Target::Before) || ending(Target::After))
+   };
    let (Some(sheet), Some(found)) = (sheet(wanted), FOUND.get()) else {
       return;
    };
    // SAFETY: the window being painted.
-   let Some(stack) = (unsafe { found.stack(x[0]) }) else {
+   let Some(stack) = (unsafe { found.stack(window) }) else {
       return;
    };
    let subject = usize::from(found.paints.subject[kind]);
@@ -119,12 +158,18 @@ unsafe fn repaint(kind: usize, x: &mut [usize; 8]) {
       }
       if kind == QUAD {
          // SAFETY: `paint_quad`'s `&PaintQuad`, `quad::BYTES` long.
-         let mut bytes = unsafe { (x[subject] as *const [u8; quad::BYTES]).read_unaligned() };
-         for prop in props {
-            restyle(&mut bytes, prop, &px);
+         let host = unsafe { (x[subject] as *const [u8; quad::BYTES]).read_unaligned() };
+         let shape = |text: &Label<'_>| {
+            // SAFETY: the window being painted.
+            unsafe { label::shaped(window as *const u8, sheet.generation, text) }
+         };
+         let (first, last) = plan(memo, &sheet.rules, host, &px).paints(&px, &shape);
+         for paint in &first {
+            // SAFETY: the window being painted, the hooks' originals.
+            unsafe { paint.paint(window) };
          }
          x[subject] = QUAD_COPY.with(|cell| {
-            cell.set(bytes);
+            cell.set(last);
             cell.as_ptr() as usize
          });
          return;
@@ -146,11 +191,27 @@ unsafe fn repaint(kind: usize, x: &mut [usize; 8]) {
 }
 
 /// Brings `memo` up to date with the rules of `sheet`, of `generation`,
-/// ending in hook `kind`'s target that match the names on `stack`.
+/// ending in hook `kind`'s target that match the names on `stack`. A new
+/// frame starts it afresh.
 fn matched(memo: &mut Memo, sheet: &Sheet, generation: u64, kind: usize, stack: Stack<'_>) {
-   if memo.sheet == generation && memo.stack == stack.bytes() {
+   let frame = FRAME.load(Ordering::Relaxed);
+   if memo.frame != frame {
+      *memo = Memo {
+         frame,
+         ..Memo::default()
+      };
+   } else if memo.sheet == generation && memo.stack == stack.bytes() {
       return;
    }
+   let kept = stack
+      .bytes()
+      .chunks_exact(stack.entry())
+      .zip(memo.stack.chunks_exact(stack.entry()))
+      .take_while(|(new, old)| new == old)
+      .count();
+   memo.hosts.truncate(kept);
+   memo.hosts.resize(stack.len(), None);
+   memo.level = (0..stack.len()).rposition(|index| stack.name(index).is_some()).unwrap_or(0);
    memo.sheet = generation;
    memo.stack.clear();
    memo.stack.extend_from_slice(stack.bytes());
@@ -172,10 +233,18 @@ fn matched(memo: &mut Memo, sheet: &Sheet, generation: u64, kind: usize, stack: 
          .chain([level(&[], ENDINGS[kind])])
          .collect::<Vec<_>>()
    });
-   memo.rules.extend(sheet.index.ending_in(ENDINGS[kind]).filter(|&number| {
-      let rule = &sheet.rules[number as usize];
-      present.contains(&rule.required) && rule.selector.matches(&path)
-   }));
+   let endings: &[Target] = if kind == QUAD {
+      &[Target::Box, Target::Before, Target::After]
+   } else {
+      &ENDINGS[kind..=kind]
+   };
+   for &ending in endings {
+      memo.rules.extend(sheet.index.ending_in(ending).filter(|&number| {
+         let rule = &sheet.rules[number as usize];
+         present.contains(&rule.required) && rule.selector.matches(&path)
+      }));
+   }
+   memo.rules.sort_unstable();
 }
 
 fn set(sides: &mut Floats, side: u8, value: Option<f32>) {
@@ -184,72 +253,344 @@ fn set(sides: &mut Floats, side: u8, value: Option<f32>) {
    }
 }
 
+/// What the rules paint with one quad of Discord's: the quads and text
+/// painted before it, then the quad the hooked call paints.
+struct Plan<'a> {
+   /// The quad as Discord painted it, which rectangles are placed against.
+   host:     [u8; quad::BYTES],
+   restyled: [u8; quad::BYTES],
+   under:    Vec<&'a [Prop]>,
+   over:     Vec<&'a [Prop]>,
+}
+
+enum Paint {
+   Quad([u8; quad::BYTES]),
+   /// Glyphs of one size and color, each where its baseline starts.
+   Glyphs {
+      color:  Floats,
+      size:   f32,
+      glyphs: Vec<Glyph>,
+   },
+}
+
+/// An element's own background gets the rectangles without text added under
+/// and over it. Its border, the same bounds painted again after its content,
+/// gets those with text, so that a label is over the border and the content.
+fn plan<'a>(
+   memo: &mut Memo,
+   rules: &'a [Rule],
+   host: [u8; quad::BYTES],
+   px: &impl Fn(&Len) -> Option<f32>,
+) -> Plan<'a> {
+   let matched = || memo.rules.iter().map(|&number| &rules[number as usize]);
+   let mut restyled = host;
+   for prop in matched().filter(|rule| rule.target() == Target::Box).flat_map(|rule| &rule.props) {
+      restyle(&mut restyled, prop, px);
+   }
+   let labelled = |rule: &Rule| {
+      rule.props.iter().any(|prop| matches!(prop, Prop::Content(text) if !text.is_empty()))
+   };
+   let added = |endings: &[Target], text: bool| {
+      matched()
+         .filter(|rule| endings.contains(&rule.target()) && labelled(rule) == text)
+         .map(|rule| &rule.props[..])
+         .collect::<Vec<_>>()
+   };
+   let (mut under, mut over) = (Vec::new(), Vec::new());
+   let bounds = floats(&host, quad::BOUNDS);
+   let slot = memo.hosts.get(memo.level).copied().flatten();
+   if filled(&host) {
+      // A background inside the last host is a child's, or the same again.
+      if !slot.is_some_and(|(outer, _)| within(bounds, outer)) {
+         (under, over) = (added(&[Target::Before], false), added(&[Target::After], false));
+         let labels = matched().any(|rule| rule.target().added() && labelled(rule));
+         if (!under.is_empty() || !over.is_empty() || labels)
+            && let Some(slot) = memo.hosts.get_mut(memo.level)
+         {
+            *slot = Some((bounds, false));
+         }
+      }
+   } else if bordered(&host)
+      && slot == Some((bounds, false))
+      && let Some(slot) = memo.hosts.get_mut(memo.level)
+   {
+      over = added(&[Target::Before, Target::After], true);
+      *slot = Some((bounds, true));
+   }
+   Plan {
+      host,
+      restyled,
+      under,
+      over,
+   }
+}
+
+impl Plan<'_> {
+   /// What to paint before the hooked call, and the quad it paints: the last
+   /// one, or an empty one where text comes last.
+   fn paints(
+      self,
+      px: &impl Fn(&Len) -> Option<f32>,
+      shape: &dyn Fn(&Label<'_>) -> Option<Rc<Shaped>>,
+   ) -> (Vec<Paint>, [u8; quad::BYTES]) {
+      let bounds = floats(&self.host, quad::BOUNDS);
+      let add = |list: &[&[Prop]]| {
+         list
+            .iter()
+            .filter_map(|props| addition(bounds, props, px, shape))
+            .flat_map(|(quad, text)| std::iter::once(Paint::Quad(quad)).chain(text))
+            .collect::<Vec<_>>()
+      };
+      let mut paints = add(&self.under);
+      paints.push(Paint::Quad(self.restyled));
+      paints.extend(add(&self.over));
+      match paints.pop() {
+         Some(Paint::Quad(last)) => (paints, last),
+         last => {
+            let mut empty = [0; quad::BYTES];
+            put(&mut empty, quad::BOUNDS, [bounds[0], bounds[1], 0.0, 0.0]);
+            (paints.into_iter().chain(last).collect(), empty)
+         },
+      }
+   }
+}
+
+impl Paint {
+   /// Through the hooks' originals, so no rule changes it again.
+   ///
+   /// # Safety
+   /// `window` is the window being painted.
+   unsafe fn paint(&self, window: usize) {
+      match self {
+         // SAFETY: `paint_quad(window, &PaintQuad)`.
+         Self::Quad(quad) => unsafe {
+            HOOKS[QUAD].pass(&Call::new([window, quad.as_ptr() as usize], []));
+         },
+         Self::Glyphs {
+            color,
+            size,
+            glyphs,
+         } => {
+            for glyph in glyphs {
+               let ints = [window, glyph.font, glyph.id as usize, color.as_ptr() as usize];
+               let call = Call::new(ints, [glyph.x, glyph.y, *size]);
+               // SAFETY: `paint_glyph(window, font, glyph, &color, x, y, size)`,
+               // which answers with an error or with nothing.
+               let error = unsafe { HOOKS[GLYPH].pass(&call) };
+               if error != 0 {
+                  label::stop("Discord would not paint a glyph of one");
+                  break;
+               }
+            }
+         },
+      }
+   }
+}
+
+/// A rectangle a rule adds to an element painted in `host`, placed as CSS
+/// places an absolutely positioned box, and its text. A rectangle with text
+/// is as large as its text and padding where the rule neither gives a size
+/// nor holds both sides. Unsaid, its text is white, 14 pixels, in the
+/// system's font. `None` while the text cannot be shaped.
+fn addition(
+   host: Floats,
+   props: &[Prop],
+   px: &impl Fn(&Len) -> Option<f32>,
+   shape: &dyn Fn(&Label<'_>) -> Option<Rc<Shaped>>,
+) -> Option<([u8; quad::BYTES], Option<Paint>)> {
+   let [x, y, width, height] = host;
+   let of = |len: &Len, extent: f32| {
+      match len.now(1.0, &[]) {
+         Some(Len::Fraction(part)) => Some(part * extent),
+         _ => px(len),
+      }
+   };
+   let mut added = [0; quad::BYTES];
+   let (mut insets, mut size, mut padding) = ([None; 4], [None; 2], [0.0; 4]);
+   let mut text = Label::of(props);
+   text.size = px(&Len::Px(text.size)).unwrap_or(text.size);
+   let (mut line_height, mut color) = (None, [0.0, 0.0, 1.0, 1.0]);
+   for prop in props {
+      restyle_added(&mut added, prop, px);
+      match prop {
+         Prop::Edge(Edges::Padding, at, len) => set(&mut padding, *at, of(len, width)),
+         Prop::Edge(Edges::Inset, at, len) => {
+            let at = usize::from(*at);
+            insets[at] = of(len, if at % 2 == 0 { height } else { width });
+         },
+         Prop::Size(Sizes::Size, axis, len) => {
+            let axis = usize::from(*axis == Axis::Height);
+            size[axis] = of(len, host[2 + axis]);
+         },
+         Prop::FontSize(said) => text.size = px(said).unwrap_or(text.size),
+         Prop::LineHeight(said) => line_height = px(said),
+         Prop::TextColor(said) => color = color_to_hsla(*said, None),
+         _ => {},
+      }
+   }
+   let [top, right, bottom, left] = insets;
+   let line = if text.text.is_empty() {
+      None
+   } else {
+      let shaped = shape(&text)?;
+      Some((line_height.unwrap_or(shaped.ascent + shaped.descent), shaped))
+   };
+   if let Some((line, shaped)) = &line {
+      let fits = |own: Option<f32>, near: Option<f32>, far: Option<f32>, content: f32| {
+         own.or_else(|| near.and(far).is_none().then_some(content))
+      };
+      size = [
+         fits(size[0], left, right, shaped.width + padding[1] + padding[3]),
+         fits(size[1], top, bottom, line + padding[0] + padding[2]),
+      ];
+   }
+   let ((x, width), (y, height)) =
+      (span(x, width, left, right, size[0]), span(y, height, top, bottom, size[1]));
+   put(&mut added, quad::BOUNDS, [x, y, width, height]);
+   let glyphs = line.map(|(line, shaped)| {
+      let left = x + padding[3];
+      let baseline = y + padding[0] + (line - shaped.ascent - shaped.descent) / 2.0 + shaped.ascent;
+      Paint::Glyphs {
+         color,
+         size: text.size,
+         glyphs: shaped
+            .glyphs
+            .iter()
+            .map(|glyph| {
+               Glyph {
+                  x: left + glyph.x,
+                  y: baseline + glyph.y,
+                  ..*glyph
+               }
+            })
+            .collect(),
+      }
+   });
+   Some((added, glyphs))
+}
+
+/// One axis of an added rectangle: from the insets given, or from one inset
+/// and a length.
+fn span(
+   start: f32,
+   extent: f32,
+   near: Option<f32>,
+   far: Option<f32>,
+   length: Option<f32>,
+) -> (f32, f32) {
+   match (near, far, length) {
+      (None, Some(far), Some(length)) => (start + extent - far - length, length),
+      (near, _, Some(length)) => (start + near.unwrap_or(0.0), length),
+      (near, far, None) => {
+         let near = near.unwrap_or(0.0);
+         (start + near, extent - near - far.unwrap_or(0.0))
+      },
+   }
+}
+
+fn within(inner: Floats, outer: Floats) -> bool {
+   const SLACK: f32 = 0.5;
+   let [x, y, width, height] = inner;
+   x >= outer[0] - SLACK
+      && y >= outer[1] - SLACK
+      && x + width <= outer[0] + outer[2] + SLACK
+      && y + height <= outer[1] + outer[3] + SLACK
+}
+
+fn floats(bytes: &[u8; quad::BYTES], at: usize) -> Floats {
+   std::array::from_fn(|index| {
+      let word = bytes[at + index * 4..at + index * 4 + 4].try_into().unwrap_or_default();
+      f32::from_ne_bytes(word)
+   })
+}
+
+fn put(bytes: &mut [u8; quad::BYTES], at: usize, value: Floats) {
+   for (index, float) in value.iter().enumerate() {
+      bytes[at + index * 4..at + index * 4 + 4].copy_from_slice(&float.to_ne_bytes());
+   }
+}
+
+fn filled(bytes: &[u8; quad::BYTES]) -> bool {
+   bytes[quad::BACKGROUND..quad::BACKGROUND + 4] != [0; 4] || floats(bytes, quad::SOLID)[3] > 0.0
+}
+
+fn bordered(bytes: &[u8; quad::BYTES]) -> bool {
+   floats(bytes, quad::BORDER_WIDTHS).iter().any(|&width| width > 0.0)
+}
+
+/// A rectangle's own declaration: its parts are all the rule's, so none
+/// waits for the quad to have it.
+fn restyle_added(bytes: &mut [u8; quad::BYTES], prop: &Prop, px: &impl Fn(&Len) -> Option<f32>) {
+   match prop {
+      Prop::Background(color) => put(bytes, quad::SOLID, color_to_hsla(*color, None)),
+      Prop::BorderColor(color) => put(bytes, quad::BORDER_COLOR, color_to_hsla(*color, None)),
+      Prop::Edge(Edges::BorderWidth | Edges::Radius, side, len) => {
+         let at = if matches!(prop, Prop::Edge(Edges::Radius, ..)) {
+            quad::CORNER_RADII
+         } else {
+            quad::BORDER_WIDTHS
+         };
+         let mut values = floats(bytes, at);
+         set(&mut values, *side, px(len));
+         put(bytes, at, values);
+      },
+      _ => {},
+   }
+}
+
 /// One `::box` declaration on a `PaintQuad`. An element paints its
 /// background and its border as separate quads, the border after its
 /// children, so a property changes only a quad that has that part.
 fn restyle(bytes: &mut [u8; quad::BYTES], prop: &Prop, px: &impl Fn(&Len) -> Option<f32>) {
-   let floats = |bytes: &[u8; quad::BYTES], at: usize| -> Floats {
-      let mut out = [0.0; 4];
-      for (index, slot) in out.iter_mut().enumerate() {
-         let word = bytes[at + index * 4..at + index * 4 + 4].try_into().unwrap_or_default();
-         *slot = f32::from_ne_bytes(word);
-      }
-      out
-   };
-   let put = |bytes: &mut [u8; quad::BYTES], at: usize, value: Floats| {
-      for (index, float) in value.iter().enumerate() {
-         bytes[at + index * 4..at + index * 4 + 4].copy_from_slice(&float.to_ne_bytes());
-      }
-   };
-   let solid = bytes[quad::BACKGROUND..quad::BACKGROUND + 4] == [0; 4];
-   let filled = !solid || floats(bytes, quad::SOLID)[3] > 0.0;
-   let bordered = floats(bytes, quad::BORDER_WIDTHS).iter().any(|&width| width > 0.0);
    match prop {
-      Prop::Background(color) if filled => {
-         bytes[quad::BACKGROUND..quad::BACKGROUND + 8].fill(0);
-         put(bytes, quad::SOLID, color_to_hsla(*color, None));
-         bytes[quad::SOLID + 16..quad::BOUNDS].fill(0);
+      Prop::Background(_) if filled(bytes) => {
+         bytes[quad::BACKGROUND..quad::BOUNDS].fill(0);
+         restyle_added(bytes, prop, px);
       },
-      Prop::BackgroundTint(color) if solid && filled => {
-         put(bytes, quad::SOLID, tint(floats(bytes, quad::SOLID), *color));
+      Prop::BackgroundTint(color) => {
+         let under = floats(bytes, quad::SOLID);
+         if bytes[quad::BACKGROUND..quad::BACKGROUND + 4] == [0; 4] && under[3] > 0.0 {
+            put(bytes, quad::SOLID, tint(under, *color));
+         }
       },
-      Prop::BorderColor(color) if bordered => {
-         put(bytes, quad::BORDER_COLOR, color_to_hsla(*color, None));
+      Prop::BorderColor(_) | Prop::Edge(Edges::BorderWidth, ..) if bordered(bytes) => {
+         restyle_added(bytes, prop, px);
       },
-      Prop::Edge(Edges::BorderWidth, side, len) if bordered => {
-         let mut widths = floats(bytes, quad::BORDER_WIDTHS);
-         set(&mut widths, *side, px(len));
-         put(bytes, quad::BORDER_WIDTHS, widths);
-      },
-      Prop::Edge(Edges::Radius, corner, len) => {
-         let mut radii = floats(bytes, quad::CORNER_RADII);
-         set(&mut radii, *corner, px(len));
-         put(bytes, quad::CORNER_RADII, radii);
-      },
+      Prop::Edge(Edges::Radius, ..) => restyle_added(bytes, prop, px),
       _ => {},
    }
 }
 
 #[cfg(test)]
 mod tests {
-   use phoenix_themes::Color;
+   use phoenix_themes::{
+      Color,
+      ThemeSpec,
+   };
 
    use super::*;
+   use crate::elements::path::tests::stack;
+
+   /// What was matched for a stack is not kept for an empty one in the next
+   /// frame.
+   #[test]
+   fn a_frame_starts_matching_afresh() {
+      let elements = ThemeSpec::parse_css("#a::box { background: #ffffff; }").elements;
+      let named = stack(&[Some("a")]);
+      let mut memo = Memo::default();
+      matched(&mut memo, &elements.dark, 1, QUAD, Stack::new(&named));
+      assert_eq!(memo.rules.len(), 1);
+      new_frame();
+      matched(&mut memo, &elements.dark, 1, QUAD, Stack::new(&[]));
+      assert_eq!(memo.rules, Vec::<u32>::new());
+   }
 
    fn quad(background: Floats, widths: Floats) -> [u8; quad::BYTES] {
       let mut bytes = [0; quad::BYTES];
-      for (at, floats) in [(quad::SOLID, background), (quad::BORDER_WIDTHS, widths)] {
-         for (index, float) in floats.iter().enumerate() {
-            bytes[at + index * 4..at + index * 4 + 4].copy_from_slice(&float.to_ne_bytes());
-         }
-      }
+      put(&mut bytes, quad::SOLID, background);
+      put(&mut bytes, quad::BORDER_WIDTHS, widths);
+      put(&mut bytes, quad::CORNER_RADII, [8.0; 4]);
       bytes
-   }
-
-   fn read(bytes: &[u8; quad::BYTES], at: usize) -> Floats {
-      std::array::from_fn(|index| {
-         f32::from_ne_bytes(bytes[at + index * 4..at + index * 4 + 4].try_into().unwrap())
-      })
    }
 
    #[test]
@@ -270,18 +611,42 @@ mod tests {
       let mut tinted_background = quad([0.5, 0.5, 0.5, 0.5], [0.0; 4]);
       restyle(&mut tinted_background, &tinted, &px);
       for bytes in [&mut background, &mut border] {
-         bytes[quad::CORNER_RADII..quad::CORNER_RADII + 4].copy_from_slice(&8f32.to_ne_bytes());
          for prop in [&tinted, &white, &red].into_iter().chain(&square) {
             restyle(bytes, prop, &px);
          }
       }
-      assert_eq!(read(&background, quad::SOLID), color_to_hsla(Color::rgb(255, 255, 255), None));
+      assert_eq!(floats(&background, quad::SOLID), color_to_hsla(Color::rgb(255, 255, 255), None));
       let [hue, saturation, lightness, alpha] = color_to_hsla(Color::rgba(255, 0, 0, 128), None);
-      assert_eq!(read(&tinted_background, quad::SOLID), [hue, saturation, lightness, 0.5 * alpha]);
-      assert_eq!(read(&background, quad::BORDER_COLOR), [0.0; 4], "no border to color");
-      assert_eq!(read(&border, quad::SOLID), [0.0; 4], "no background to fill");
-      assert_eq!(read(&border, quad::BORDER_COLOR), color_to_hsla(Color::rgb(255, 0, 0), None));
-      assert_eq!(read(&background, quad::CORNER_RADII), [0.0; 4]);
-      assert_eq!(read(&border, quad::CORNER_RADII), [0.0; 4]);
+      assert_eq!(floats(&tinted_background, quad::SOLID), [hue, saturation, lightness, 0.5 * alpha]);
+      assert_eq!(floats(&background, quad::BORDER_COLOR), [0.0; 4], "no border to color");
+      assert_eq!(floats(&border, quad::SOLID), [0.0; 4], "no background to fill");
+      assert_eq!(floats(&border, quad::BORDER_COLOR), color_to_hsla(Color::rgb(255, 0, 0), None));
+      assert_eq!(floats(&background, quad::CORNER_RADII), [0.0; 4]);
+      assert_eq!(floats(&border, quad::CORNER_RADII), [0.0; 4]);
+   }
+
+   /// The cache of shaped labels knows a text by its address, so each paint
+   /// hands it the sheet's own and not a copy, whose address another label's
+   /// copy can have next.
+   #[test]
+   fn a_label_is_shaped_from_the_sheets_own_text() {
+      let css = "#a::after { content: \"one\"; font-family: \"X\"; }
+                 #a::before { content: \"two\"; font-family: \"Y\"; }";
+      let sheet = ThemeSpec::parse_css(css).elements.dark;
+      let own = sheet.rules.iter().map(|rule| Label::of(&rule.props));
+      let own = own.map(|label| (label.text.as_ptr(), label.family.as_ptr())).collect::<Vec<_>>();
+      let named = stack(&[Some("a")]);
+      let mut memo = Memo::default();
+      matched(&mut memo, &sheet, 1, QUAD, Stack::new(&named));
+      let px = |_: &Len| None;
+      let shaped = RefCell::new(Vec::new());
+      let shape = |label: &Label<'_>| {
+         shaped.borrow_mut().push((label.text.as_ptr(), label.family.as_ptr()));
+         None
+      };
+      for host in [quad([0.0, 0.0, 0.1, 1.0], [0.0; 4]), quad([0.0; 4], [1.0; 4])] {
+         plan(&mut memo, &sheet.rules, host, &px).paints(&px, &shape);
+      }
+      assert_eq!(shaped.into_inner(), own);
    }
 }

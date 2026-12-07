@@ -79,6 +79,11 @@ impl<'a> Stack<'a> {
       self.bytes
    }
 
+   /// The bytes of one entry.
+   pub const fn entry(&self) -> usize {
+      self.entry
+   }
+
    pub const fn len(&self) -> usize {
       self.bytes.len() / self.entry
    }

@@ -74,6 +74,9 @@ unsafe fn lay_out_div(call: Call) -> usize {
       }
    }
    if sheet(lays_out).is_none() {
+      // Layout runs before paint, so this keeps what `::before` and `::after`
+      // remember per frame from outliving it.
+      super::paint::new_frame();
       // SAFETY: the caller's call.
       return unsafe { DIV.pass(&call) };
    }
@@ -90,6 +93,9 @@ unsafe fn lay_out_div(call: Call) -> usize {
       })
       .unwrap_or(usize::MAX);
    let _leave = Leave(depth);
+   if depth == 0 {
+      super::paint::new_frame();
+   }
    if let Some(found) = FOUND.get()
       && env != 0
    {

@@ -8,9 +8,12 @@
 //! `@font-face`s.
 
 use std::sync::{
+   Mutex,
    PoisonError,
    RwLock,
 };
+
+use phoenix_sigs::locate::line::FontShape;
 
 /// The main and code families, empty for Discord's own: a plugin's, then
 /// the active theme's.
@@ -83,6 +86,44 @@ pub fn register(path: &std::path::Path) -> Result<Vec<String>, String> {
 
 pub fn is_supported() -> bool {
    hook::installed()
+}
+
+/// The text system Discord last looked a font up in.
+pub fn system() -> usize {
+   hook::SYSTEM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The fonts labels are set in, upright, a family and a weight each.
+#[derive(Default)]
+struct Wanted {
+   /// Those to look up at Discord's next lookup.
+   next:  Option<(FontShape, Vec<(&'static str, f32)>)>,
+   /// Those looked up, with their numbers.
+   found: Vec<(&'static str, f32, usize)>,
+}
+
+static WANTED: Mutex<Wanted> = Mutex::new(Wanted {
+   next:  None,
+   found: Vec::new(),
+});
+
+/// Has `fonts` looked up the next time Discord looks one up, their families
+/// mapped as Discord's are.
+pub fn want<'a>(shape: FontShape, fonts: impl Iterator<Item = (&'a str, f32)>) {
+   let fonts = fonts.map(|(family, weight)| (crate::gpui::intern_str(family), weight)).collect();
+   *WANTED.lock().unwrap_or_else(PoisonError::into_inner) = Wanted {
+      next:  Some((shape, fonts)),
+      found: Vec::new(),
+   };
+}
+
+/// The number of a font [`want`] asked for, once it was looked up.
+pub fn number(family: &str, weight: f32) -> Option<usize> {
+   let same = |font: &&(&str, f32, usize)| {
+      font.0 == family && font.1.to_bits() == weight.to_bits()
+   };
+   let wanted = WANTED.lock().unwrap_or_else(PoisonError::into_inner);
+   wanted.found.iter().find(same).map(|font| font.2)
 }
 
 pub fn install(image: &phoenix_hook::image::Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -590,14 +631,22 @@ mod hook {
    use std::sync::{
       OnceLock,
       PoisonError,
+      atomic::{
+         AtomicUsize,
+         Ordering,
+      },
    };
 
    use phoenix_hook::image::Image;
-   use phoenix_sigs::locate;
+   use phoenix_sigs::locate::{
+      self,
+      line::FontShape,
+   };
 
    use super::{
       FONTS,
       THEME,
+      WANTED,
    };
    use crate::gpui::SharedString;
 
@@ -605,6 +654,7 @@ mod hook {
    type ResolveFn = unsafe extern "C" fn(*const u8, *mut SharedString) -> usize;
 
    static ORIGINAL: OnceLock<ResolveFn> = OnceLock::new();
+   pub(super) static SYSTEM: AtomicUsize = AtomicUsize::new(0);
 
    #[derive(Clone, Copy)]
    pub(super) enum Role {
@@ -679,8 +729,52 @@ mod hook {
       std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()
    }
 
-   /// `resolve_font(self, font)`: rewrites `font.family`, its first field.
-   extern "C" fn on_resolve_font(system: *const u8, family: *mut SharedString) -> usize {
+   /// `resolve_font(self, font)`.
+   pub(super) extern "C" fn on_resolve_font(system: *const u8, font: *mut SharedString) -> usize {
+      SYSTEM.store(system as usize, Ordering::Relaxed);
+      let next = WANTED.lock().unwrap_or_else(PoisonError::into_inner).next.take();
+      if let Some((shape, fonts)) = next.filter(|_| !font.is_null()) {
+         // SAFETY: Discord's live `&Font`, whose weight and style `shape` says.
+         let found = unsafe { look_up(system, font, &shape, &fonts) };
+         WANTED.lock().unwrap_or_else(PoisonError::into_inner).found = found;
+      }
+      resolve(system, font)
+   }
+
+   /// The numbers of `fonts`, looked up in Discord's `font`, whose family,
+   /// weight and style are theirs for as long as that takes.
+   ///
+   /// # Safety
+   /// `font` is a live `gpui::Font` of that shape.
+   unsafe fn look_up(
+      system: *const u8,
+      font: *mut SharedString,
+      shape: &FontShape,
+      fonts: &[(&'static str, f32)],
+   ) -> Vec<(&'static str, f32, usize)> {
+      // SAFETY: fields of the caller's font, its family the first.
+      unsafe {
+         let weight = font.byte_add(shape.weight).cast::<f32>();
+         let style = font.byte_add(shape.style).cast::<u8>();
+         let own = (font.read(), weight.read(), style.read());
+         style.write(0);
+         let found = fonts
+            .iter()
+            .map(|&(family, heavy)| {
+               font.write(SharedString::from_static(family));
+               weight.write(heavy);
+               (family, heavy, resolve(system, font))
+            })
+            .collect();
+         font.write(own.0);
+         weight.write(own.1);
+         style.write(own.2);
+         found
+      }
+   }
+
+   /// Looks `family`'s font up, its family, the first field, mapped first.
+   fn resolve(system: *const u8, family: *mut SharedString) -> usize {
       let plugin = *FONTS.read().unwrap_or_else(PoisonError::into_inner);
       let theme = *THEME.read().unwrap_or_else(PoisonError::into_inner);
       let either = |plugin: &'static str, theme| if plugin.is_empty() { theme } else { plugin };

@@ -312,6 +312,10 @@ pub static ELEMENT_STYLES: Locator<locate::elements::ElementStyles> =
    });
 pub static ELEMENT_PAINTS: Locator<locate::paint::Paints> =
    Locator::new("paint::paints", |ix| locate::paint::paints(ix));
+pub static ELEMENT_LABELS: Locator<locate::paint::TextLayout> =
+   Locator::new("paint::text_layout", |ix| {
+      locate::paint::text_layout(ix, &ELEMENT_PAINTS.get(ix)?)
+   });
 pub static SCENE_DRAW: Locator<SceneDraw> =
    Locator::new("mana_theme::scene_draw", |ix| mana_theme::scene_draw(ix));
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]

@@ -51,6 +51,7 @@ macro_rules! hook {
    }};
 }
 
+mod label;
 mod layout;
 mod paint;
 mod path;
@@ -93,7 +94,10 @@ use phoenix_sigs::{
       },
       elements_target,
       gpui_layout::GpuiLayout,
-      paint::Paints,
+      paint::{
+         Paints,
+         TextLayout,
+      },
    },
 };
 use phoenix_themes::{
@@ -119,6 +123,8 @@ struct Found {
    styles: ElementStyles,
    gpui:   &'static GpuiLayout,
    paints: Paints,
+   /// `None` where labels are off.
+   text:   Option<TextLayout>,
    names:  path::Names,
 }
 
@@ -190,6 +196,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          styles: crate::located::ELEMENT_STYLES.get(ix)?,
          gpui:   crate::gpui::layout().ok_or("GPUI layouts did not decode")?,
          paints: crate::located::ELEMENT_PAINTS.get(ix)?,
+         text:   crate::located::ELEMENT_LABELS.get(ix).map_err(|why| label::stop(&why)).ok(),
          names:  path::Names::new((fade.element_id_tag, fade.element_id_str), image),
       })
    })();
@@ -379,7 +386,14 @@ impl Flushed {
       let generation = self.generation;
       let repaint = self.showing.is_some() || showing.is_some();
       self.showing = showing.clone().map(|elements| (elements, mode));
-      IN_EFFECT.set(showing.map(|elements| Rc::new(InEffect { elements, mode, generation })));
+      let showing = showing.map(|elements| Rc::new(InEffect { elements, mode, generation }));
+      let found = FOUND.get().and_then(|found| found.text.as_ref());
+      if let (Some(sheet), Some(found)) = (&showing, found) {
+         let labels = sheet.rules.iter().map(|rule| label::Label::of(&rule.props));
+         let labels = labels.filter(|label| !label.text.is_empty());
+         crate::gpui_font::want(found.font, labels.map(|label| (label.family, label.weight)));
+      }
+      IN_EFFECT.set(showing);
       repaint
    }
 
@@ -448,6 +462,19 @@ type PassFn = unsafe extern "C-unwind" fn(
 struct Call {
    x: [usize; 8],
    d: [f64; 8],
+}
+
+impl Call {
+   /// A call of our own, zero in every register not given.
+   fn new<const X: usize, const D: usize>(ints: [usize; X], floats: [f32; D]) -> Self {
+      let mut call = Self {
+         x: [0; 8],
+         d: [0.0; 8],
+      };
+      call.x[..X].copy_from_slice(&ints);
+      call.d[..D].copy_from_slice(&floats.map(|float| f64::from_bits(float.to_bits().into())));
+      call
+   }
 }
 
 /// A function element rules run in front of.
