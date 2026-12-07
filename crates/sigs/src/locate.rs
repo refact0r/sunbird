@@ -34,6 +34,8 @@ pub mod folder_icon;
 #[cfg(desktop_locators)]
 pub mod elements;
 #[cfg(desktop_locators)]
+pub mod paint;
+#[cfg(desktop_locators)]
 pub mod forward;
 #[cfg(desktop_locators)]
 pub mod frames;
@@ -1445,6 +1447,24 @@ pub const LOCATORS: &[Locator] = &[
             let gpui = gpui::gpui(ix)?;
             let layout = gpui_layout::gpui_layouts(ix, &gpui)?;
             elements::element_styles(ix, &gpui, &layout).map(|found| format!("{found:x?}"))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "element paints",
+      families: DESKTOP,
+      run:      |ix| {
+         on_elements_target(ix, || {
+            let found = paint::paints(ix)?;
+            Ok(format!(
+               "glyph {}, image {}, svg {}, quad {}, {:x?}",
+               hookable(ix, found.glyph)?,
+               hookable(ix, found.image)?,
+               hookable(ix, found.svg)?,
+               hookable(ix, found.quad)?,
+               found.subject
+            ))
          })
       },
    },
@@ -2939,6 +2959,19 @@ pub(crate) fn one_decoded<C, T>(
       (0, Some(err)) => Err(err),
       (count, _) => Err(format!("{what} matched {count} times")),
    }
+}
+
+/// The register `func` moves argument `arg` to among its first `head`
+/// instructions, to keep it.
+#[cfg(desktop_locators)]
+pub(crate) fn kept(ix: &Index<'_>, func: &Func<'_>, arg: usize, head: usize) -> Option<Reg> {
+   let arg = ix.isa.arg(arg)?;
+   func.head(head).iter().find_map(|step| {
+      match step.op {
+         Op::Move { dst, src } if src == arg => Some(dst),
+         _ => None,
+      }
+   })
 }
 
 /// The top `(count, value)` if it beats the runner-up `margin` times over.
