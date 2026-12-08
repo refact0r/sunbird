@@ -494,7 +494,8 @@ fn id_stack(capacity: isize, inline: u64, length: u64) -> Option<IdStack> {
 pub struct NodeLayout {
    /// `TaffyLayoutEngine::request_layout(engine, &mut Style, children,
    /// count)`, where every element hands the layout engine its finished
-   /// style.
+   /// style. `rem_size` and `scale_factor` ride in the first two float
+   /// registers.
    pub request: usize,
    pub style:   NodeStyle,
 }
@@ -533,6 +534,7 @@ pub fn node_layout(ix: &Index<'_>) -> Found<NodeLayout> {
       .map(|func| func.start)
       .collect::<Vec<_>>();
    let request = one("TaffyLayoutEngine::request_layout", &found)?;
+   passes_on(ix, &ix.func(request)?)?;
    let to_taffy = ix.func(request)?.call(0)?;
    let style = node_style(ix)?;
    let read = reads(ix, &to_taffy);
@@ -681,10 +683,10 @@ fn refine_copies(ix: &Index<'_>, steps: Vec<Step>) -> Vec<(usize, usize, u8)> {
    copies
 }
 
-/// The offsets a function loads through its first argument, or a register
-/// holding it, or takes the address of.
+/// The offsets a function returning through a slot loads through its first
+/// argument, or a register holding it, or takes the address of.
 fn reads(ix: &Index<'_>, func: &Func<'_>) -> Vec<usize> {
-   let Some(arg) = ix.isa.arg(0) else {
+   let Some(arg) = ix.isa.slot_arg(0) else {
       return Vec::new();
    };
    let mut offsets = Vec::new();
