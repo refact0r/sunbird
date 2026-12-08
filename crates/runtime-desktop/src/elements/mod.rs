@@ -408,8 +408,11 @@ impl Flushed {
 
    /// Makes Discord's families stand for those the faces of `elements` name: a
    /// `local()` family, or the one family in a `url()`'s file. A `url()` face
-   /// named for its file's own family only registers it. Without `elements`,
-   /// Discord's families are their own.
+   /// named for its file's own family only registers it. A `local()` face
+   /// naming a family the theme brings in files, none of which registered, is
+   /// left out unless that family is installed, as CSS leaves out a `local()`
+   /// font that is not there. Without `elements`, Discord's families are their
+   /// own.
    fn fonts(&self, elements: Option<&Elements>) {
       let Some(elements) = elements else {
          crate::gpui_font::set_theme([]);
@@ -418,8 +421,28 @@ impl Flushed {
       let in_file = |url: &str| {
          self.fonts.iter().find(|(known, _)| known == url).map(|(_, families)| families)
       };
+      let installed = std::cell::OnceCell::new();
+      let missing = |family: &str| {
+         let mut urls = elements
+            .faces
+            .iter()
+            .filter_map(|face| {
+               match &face.src {
+                  Src::Url(url) if face.family.eq_ignore_ascii_case(family) => Some(url),
+                  Src::Url(_) | Src::Local(_) => None,
+               }
+            })
+            .peekable();
+         urls.peek().is_some()
+            && urls.all(|url| in_file(url).is_none())
+            && !installed
+               .get_or_init(crate::gpui_font::families)
+               .iter()
+               .any(|name| name.eq_ignore_ascii_case(family))
+      };
       let named = elements.faces.iter().filter_map(|face| {
          let family = match &face.src {
+            Src::Local(family) if missing(family) => return None,
             Src::Local(family) => family,
             Src::Url(url) => {
                let families = in_file(url)?;
@@ -711,6 +734,26 @@ mod tests {
       assert_eq!(crate::gpui_font::theme().0, "Geneva");
       reset();
       assert_eq!(crate::gpui_font::theme().0, "");
+      let _ = std::fs::remove_dir_all(&home);
+   }
+
+   /// A `local()` face naming a family the theme's files were to bring, none
+   /// of them there, leaves Discord's family its own.
+   #[test]
+   fn a_local_face_needs_its_family_there() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset();
+      let home =
+         std::env::temp_dir().join(format!("sunbird-local-face-test-{}", std::process::id()));
+      std::fs::create_dir_all(home.join("themes")).expect("themes folder");
+      let css = "@font-face { font-family: \"Sunbird Missing\"; src: url(\"fonts/missing.ttf\"); }
+                 @font-face { font-family: \"gg sans\"; src: local(\"sunbird missing\"); }
+                 @font-face { font-family: \"gg sans mono\"; src: local(\"Menlo\"); }";
+      let elements = Arc::new(ThemeSpec::parse_css(css).elements);
+      apply(Some(&elements), "t", Some(&home));
+      flush(ThemeMode::Dark);
+      assert_eq!(crate::gpui_font::theme(), ("", "Menlo"));
+      reset();
       let _ = std::fs::remove_dir_all(&home);
    }
 

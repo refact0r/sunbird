@@ -61,7 +61,7 @@ pub fn is_discords(family: &str) -> bool {
 }
 
 /// The main and code families the active theme's `@font-face`s give.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 pub fn theme() -> (&'static str, &'static str) {
    *THEME.read().unwrap_or_else(PoisonError::into_inner)
 }
