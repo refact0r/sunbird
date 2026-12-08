@@ -547,14 +547,18 @@ fn definite_word(len: Len, zoom: f32, measured: &[f32]) -> Option<u64> {
 /// Whether `ptr` looks like a boxed `StyleRefinement`: the system allocator
 /// says it is a block of that size. That stops most writes through a box read
 /// from a field a build moved, not all: a freed block passes, and so can a
-/// stray pointer.
+/// stray pointer. Under a preloaded allocator no box does on Linux, so rules
+/// that write a style do nothing there.
 fn is_style_box(ptr: *const u8, found: &Found) -> bool {
    let boxed =
       !ptr.is_null() && ptr.addr().is_multiple_of(16) && is_block_of(ptr, found.gpui.style.bytes);
    if !boxed && !ptr.is_null() {
       static TOLD: Once = Once::new();
       TOLD.call_once(|| {
-         log::warn!("element rules: a style box at {ptr:p} is not one; such elements are left alone");
+         log::warn!(
+            "element rules: the system allocator knows no style box at {ptr:p}, so rules that \
+             write to one like it do nothing (under a preloaded allocator, all of them)"
+         );
       });
    }
    boxed
@@ -568,7 +572,38 @@ fn is_block_of(ptr: *const u8, bytes: usize) -> bool {
    unsafe { libc::malloc_size(ptr.cast()) == libc::malloc_good_size(bytes) }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Discord's Rust heap on Linux is glibc's, which keeps a block's size, three
+/// flag bits low, in the word before it: the request plus that word, rounded
+/// to 16, or up to one minimum block more when glibc kept a remainder too
+/// small to split. `ptr` may be no box at all, so the word is read without
+/// faulting.
+#[cfg(target_os = "linux")]
+fn is_block_of(ptr: *const u8, bytes: usize) -> bool {
+   const FLAGS: usize = 0b111;
+   const MMAPPED: usize = 0b010;
+   const MIN: usize = 32;
+   let mut header = 0usize;
+   let word = size_of::<usize>();
+   let local = libc::iovec {
+      iov_base: (&raw mut header).cast(),
+      iov_len:  word,
+   };
+   let remote = libc::iovec {
+      iov_base: ptr.wrapping_sub(word).cast_mut().cast(),
+      iov_len:  word,
+   };
+   // SAFETY: reads this process's memory into `header`; a word that is not
+   // mapped fails with `EFAULT`.
+   let read = unsafe {
+      libc::process_vm_readv(libc::getpid(), &raw const local, 1, &raw const remote, 1, 0)
+   };
+   let fits = (bytes + word).next_multiple_of(16).max(MIN);
+   read == word.cast_signed()
+      && header & MMAPPED == 0
+      && (fits..fits + MIN).contains(&(header & !FLAGS))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const fn is_block_of(_: *const u8, _: usize) -> bool {
    false
 }
@@ -628,6 +663,36 @@ mod tests {
             assert!(!is_block_of(block.add(16), bytes), "{bytes:#x}");
             libc::free(block.cast());
          }
+      }
+   }
+
+   /// A block glibc handed out of a refinement's size is one; a small number
+   /// and a pointer whose word before it is on a page not mapped are not, and
+   /// reading them does not fault.
+   #[cfg(target_os = "linux")]
+   #[test]
+   fn only_a_heap_block_of_the_size_is_a_style_box() {
+      const BYTES: usize = 0x280;
+      // SAFETY: plain allocation and mapping calls; each is released below.
+      unsafe {
+         let block = libc::malloc(BYTES).cast::<u8>();
+         assert!(is_block_of(block, BYTES));
+         assert!(!is_block_of(block, BYTES / 2));
+         libc::free(block.cast());
+         assert!(!is_block_of(0x10 as *const u8, BYTES));
+         let page = 4096;
+         let pages = libc::mmap(
+            std::ptr::null_mut(),
+            2 * page,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+         );
+         assert_ne!(pages, libc::MAP_FAILED);
+         libc::munmap(pages, page);
+         assert!(!is_block_of(pages.cast::<u8>().add(page), BYTES));
+         libc::munmap(pages.cast::<u8>().add(page).cast(), page);
       }
    }
 
