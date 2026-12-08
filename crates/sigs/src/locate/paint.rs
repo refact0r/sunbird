@@ -14,6 +14,7 @@ use crate::{
       Value,
       flow,
    },
+   layout,
    locate::{
       kept,
       line::{
@@ -42,6 +43,28 @@ pub struct Paints {
    /// The argument register holding the color, the corner radii, the color
    /// and the quad, in the order of the functions above.
    pub subject: [Reg; 4],
+   pub shape:   QuadShape,
+}
+
+/// Where `gpui::PaintQuad`, laid out as the compiler chose, keeps what
+/// `paint_quad` reads through its pointer. Read off it by [`paints`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QuadShape {
+   /// `Background`, [`layout::BACKGROUND`] bytes.
+   pub background:    usize,
+   pub bounds:        usize,
+   pub corner_radii:  usize,
+   pub border_widths: usize,
+   pub border_color:  usize,
+   pub bytes:         usize,
+}
+
+impl QuadShape {
+   /// The background's solid color, after its tag and color space words.
+   #[must_use]
+   pub const fn solid(&self) -> usize {
+      self.background + 8
+   }
 }
 
 /// Where the text of a rectangle a rule adds is shaped, the way Discord
@@ -60,22 +83,6 @@ pub struct TextLayout {
    pub text_system:        usize,
    pub line:               LineShape,
    pub font:               FontShape,
-}
-
-/// `gpui::PaintQuad`, which `paint_quad` reads through its pointer.
-///
-/// A border style word, a `Background` (a kind and color space word each, the
-/// solid color, a gradient), then four sets of four floats. Checked against
-/// the code by [`paints`].
-pub mod quad {
-   pub const BACKGROUND: usize = 4;
-   /// The solid color in the background.
-   pub const SOLID: usize = BACKGROUND + 8;
-   pub const BOUNDS: usize = 76;
-   pub const CORNER_RADII: usize = 92;
-   pub const BORDER_WIDTHS: usize = 108;
-   pub const BORDER_COLOR: usize = 124;
-   pub const BYTES: usize = 140;
 }
 
 /// What `paint_image` says when its sprite does not fit, a string of
@@ -142,15 +149,13 @@ pub fn paints(ix: &Index<'_>) -> Found<Paints> {
       .filter(|&arg| reads(ix, &steps, arg) != (0, false))
       .collect::<Vec<_>>();
    let quad_arg = crate::one("paint_quad's quad", &read)?;
-   if !reads_quad(ix, &quad, quad_arg) {
-      return Err(format!("{quad:?} reads no quad of {} bytes", quad::BYTES));
-   }
    Ok(Paints {
       glyph: glyph.start,
       image: image.start,
       svg: svg.start,
       quad: quad.start,
       subject: [subject(ix, &glyph)?, subject(ix, &image)?, subject(ix, &svg)?, quad_arg],
+      shape: quad_shape(ix, &quad, quad_arg)?,
    })
 }
 
@@ -193,6 +198,110 @@ fn reads(ix: &Index<'_>, steps: &[Step], arg: Reg) -> (u16, bool) {
       }
    });
    (within, past)
+}
+
+/// Reads [`QuadShape`] off `paint_quad`, which turns the quad into the
+/// scene's own. It snaps the bounds by their origin and their far corner,
+/// the origin plus the size; scales the corner radii as one vector; keeps a
+/// border width of zero at zero, so tests each against zero; reads the
+/// background's tag and color space as one word; and fades the background's
+/// solid color and the border color by the element's opacity, both alphas by
+/// one multiplier. The parts must not overlap.
+fn quad_shape(ix: &Index<'_>, quad: &Func<'_>, arg: Reg) -> Found<QuadShape> {
+   /// An `Hsla`'s alpha, and the solid color's in a `Background`.
+   const ALPHA: usize = 12;
+   let mut held = [None::<(usize, usize)>; 32];
+   let (mut sums, mut scaled, mut zeroed, mut faded, mut words) =
+      (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+   let mut bytes = 0;
+   flow::follow(ix.isa, &quad.steps(), arg, |step, through| {
+      let Some(word) = ix.image.read_u32(step.at) else {
+         return;
+      };
+      let field = |reg: u32, size: usize| {
+         held[reg as usize].and_then(|(at, width)| (width == size).then_some(at))
+      };
+      let (n, m) = ((word >> 5) & 31, (word >> 16) & 31);
+      if word & 0xFFE0_FC00 == 0x0E20_D400
+         && let (Some(first), Some(second)) = (field(n, 8), field(m, 8))
+         && first.abs_diff(second) == 8
+      {
+         sums.push(first.min(second));
+      } else if word & 0xFFC0_F400 == 0x4F80_9000 {
+         scaled.extend(field(n, 16));
+      } else if word & 0xFFFF_FC1F == 0x1E20_2008 {
+         zeroed.extend(field(n, 4));
+      } else if word & 0xFFE0_FC00 == 0x1E20_0800 {
+         match (field(n, 4), field(m, 4)) {
+            (Some(at), None) => faded.push((m, at)),
+            (None, Some(at)) => faded.push((n, at)),
+            _ => {},
+         }
+      }
+      if writes_float(word) {
+         held[(word & 31) as usize] = None;
+      }
+      let load = match step.op {
+         Op::VecLoad { reg, base, offset, size } => Some((vec![reg], base, offset, size)),
+         Op::VecLoadPair { regs, base, offset, size } => Some((regs.to_vec(), base, offset, size)),
+         _ => None,
+      };
+      if let Some((regs, base, offset, size)) = load {
+         let size = usize::from(size);
+         let at = usize::try_from(offset).ok().filter(|_| through(base));
+         for (index, reg) in regs.into_iter().enumerate() {
+            let at = at.map(|at| at + index * size);
+            held[usize::from(reg)] = at.map(|at| (at, size));
+            bytes = bytes.max(at.map_or(0, |at| at + size));
+         }
+      }
+      if let Op::Load { base, offset, size, .. } = step.op
+         && through(base)
+         && let Ok(at) = usize::try_from(offset)
+      {
+         bytes = bytes.max(at + usize::from(size));
+         if size == 8 {
+            words.push(at);
+         }
+      }
+   });
+   let background = only(words, "PaintQuad background")?;
+   let solid = background + 8 + ALPHA;
+   let gradient = background..background + layout::BACKGROUND;
+   let border_color = faded
+      .iter()
+      .filter(|&&(by, at)| faded.contains(&(by, solid)) && !gradient.contains(&at))
+      .filter_map(|&(_, at)| at.checked_sub(ALPHA))
+      .collect();
+   let sides = zeroed
+      .iter()
+      .copied()
+      .filter(|&at| (1..4).all(|side| zeroed.contains(&(at + 4 * side))))
+      .collect();
+   let shape = QuadShape {
+      background,
+      bounds: only(sums, "PaintQuad bounds")?,
+      corner_radii: only(scaled, "PaintQuad corner radii")?,
+      border_widths: only(sides, "PaintQuad border widths")?,
+      border_color: only(border_color, "PaintQuad border color")?,
+      bytes,
+   };
+   let mut parts = [
+      (shape.background, layout::BACKGROUND),
+      (shape.bounds, 16),
+      (shape.corner_radii, 16),
+      (shape.border_widths, 16),
+      (shape.border_color, 16),
+   ];
+   parts.sort_unstable();
+   let end = parts.iter().map(|&(at, size)| at + size).max().unwrap_or(0);
+   if parts.windows(2).any(|pair| pair[0].0 + pair[0].1 > pair[1].0)
+      || end > bytes
+      || bytes > layout::PAINT_QUAD_CAP
+   {
+      return Err(format!("{quad:?} reads a quad of overlapping parts: {shape:x?}"));
+   }
+   Ok(shape)
 }
 
 /// Locates [`TextLayout`].
@@ -309,19 +418,11 @@ fn copies<'ix>(ix: &'ix Index<'ix>, insert: &Func<'ix>) -> Option<Funcs<'ix>> {
    Some(ix.func(body[0]).ok()?.callers().filter(|func| func.calls() == body))
 }
 
-/// Whether `paint_quad` reads the quad's bounds and its last two floats
-/// through `arg` where [`quad`] has them: `ldur dT, [xA, #bounds]` and
-/// `ldp sA, sB, [xA, #bytes - 8]`.
-fn reads_quad(ix: &Index<'_>, func: &Func<'_>, arg: Reg) -> bool {
-   const HEAD: usize = 160;
-   #[expect(clippy::cast_possible_truncation, reason = "both offsets are under 512")]
-   let (bounds, last) = (quad::BOUNDS as u32, (quad::BYTES as u32 - 8) / 4);
-   let base = u32::from(arg) << 5;
-   let words = func
-      .head(HEAD)
-      .iter()
-      .filter_map(|step| ix.image.read_u32(step.at))
-      .collect::<Vec<u32>>();
-   words.iter().any(|&word| word & !31 == 0xFC40_0000 | bounds << 12 | base)
-      && words.iter().any(|&word| word & !(31 | 31 << 10) == 0x2D40_0000 | last << 15 | base)
+/// Whether the instruction writes the SIMD and FP register its low five bits
+/// name: data processing other than a compare, or a load.
+const fn writes_float(word: u32) -> bool {
+   let compare = word & 0xFF20_FC07 == 0x1E20_2000 || word & 0xFF20_0C00 == 0x1E20_0400;
+   let processing = word & 0x0E00_0000 == 0x0E00_0000 && !compare;
+   let load = word & 0x0E00_0000 == 0x0C00_0000 && word & 0x0040_0000 != 0;
+   processing || load
 }

@@ -25,7 +25,10 @@ use std::{
    },
 };
 
-use phoenix_sigs::locate::paint::quad;
+use phoenix_sigs::{
+   layout,
+   locate::paint::QuadShape,
+};
 use phoenix_themes::elements::{
    Sheet,
    props::{
@@ -86,7 +89,8 @@ type Floats = [f32; 4];
 thread_local! {
    /// What a hooked call reads in place of Discord's own argument.
    static FLOATS: Cell<Floats> = const { Cell::new([0.0; 4]) };
-   static QUAD_COPY: Cell<[u8; quad::BYTES]> = const { Cell::new([0; quad::BYTES]) };
+   static QUAD_COPY: Cell<[u8; layout::PAINT_QUAD_CAP]> =
+      const { Cell::new([0; layout::PAINT_QUAD_CAP]) };
    /// The rules each hook matched for the last ID stack it saw. The glyphs of
    /// one run of text come one after another under the same stack.
    static MEMO: RefCell<[Memo; 4]> = RefCell::new(Default::default());
@@ -157,8 +161,8 @@ unsafe fn repaint(kind: usize, x: &mut [usize; 8]) {
          return;
       }
       if kind == QUAD {
-         // SAFETY: `paint_quad`'s `&PaintQuad`, `quad::BYTES` long.
-         let host = unsafe { (x[subject] as *const [u8; quad::BYTES]).read_unaligned() };
+         // SAFETY: `paint_quad`'s `&PaintQuad`, of the shape `paints` read.
+         let host = unsafe { Quad::read(x[subject] as *const u8, &found.paints.shape) };
          let shape = |text: &Label<'_>| {
             // SAFETY: the window being painted.
             unsafe { label::shaped(window as *const u8, sheet.generation, text) }
@@ -169,7 +173,7 @@ unsafe fn repaint(kind: usize, x: &mut [usize; 8]) {
             unsafe { paint.paint(window) };
          }
          x[subject] = QUAD_COPY.with(|cell| {
-            cell.set(last);
+            cell.set(last.bytes);
             cell.as_ptr() as usize
          });
          return;
@@ -257,14 +261,14 @@ fn set(sides: &mut Floats, side: u8, value: Option<f32>) {
 /// painted before it, then the quad the hooked call paints.
 struct Plan<'a> {
    /// The quad as Discord painted it, which rectangles are placed against.
-   host:     [u8; quad::BYTES],
-   restyled: [u8; quad::BYTES],
+   host:     Quad,
+   restyled: Quad,
    under:    Vec<&'a [Prop]>,
    over:     Vec<&'a [Prop]>,
 }
 
 enum Paint {
-   Quad([u8; quad::BYTES]),
+   Quad(Quad),
    /// Glyphs of one size and color, each where its baseline starts.
    Glyphs {
       color:  Floats,
@@ -279,13 +283,13 @@ enum Paint {
 fn plan<'a>(
    memo: &mut Memo,
    rules: &'a [Rule],
-   host: [u8; quad::BYTES],
+   host: Quad,
    px: &impl Fn(&Len) -> Option<f32>,
 ) -> Plan<'a> {
    let matched = || memo.rules.iter().map(|&number| &rules[number as usize]);
    let mut restyled = host;
    for prop in matched().filter(|rule| rule.target() == Target::Box).flat_map(|rule| &rule.props) {
-      restyle(&mut restyled, prop, px);
+      restyle(&mut restyled, &host, prop, px);
    }
    let labelled = |rule: &Rule| {
       rule.props.iter().any(|prop| matches!(prop, Prop::Content(text) if !text.is_empty()))
@@ -297,9 +301,9 @@ fn plan<'a>(
          .collect::<Vec<_>>()
    };
    let (mut under, mut over) = (Vec::new(), Vec::new());
-   let bounds = floats(&host, quad::BOUNDS);
+   let bounds = host.bounds();
    let slot = memo.hosts.get(memo.level).copied().flatten();
-   if filled(&host) {
+   if host.filled() {
       // A background inside the last host is a child's, or the same again.
       if !slot.is_some_and(|(outer, _)| within(bounds, outer)) {
          (under, over) = (added(&[Target::Before], false), added(&[Target::After], false));
@@ -310,7 +314,7 @@ fn plan<'a>(
             *slot = Some((bounds, false));
          }
       }
-   } else if bordered(&host)
+   } else if host.bordered()
       && slot == Some((bounds, false))
       && let Some(slot) = memo.hosts.get_mut(memo.level)
    {
@@ -332,12 +336,11 @@ impl Plan<'_> {
       self,
       px: &impl Fn(&Len) -> Option<f32>,
       shape: &dyn Fn(&Label<'_>) -> Option<Rc<Shaped>>,
-   ) -> (Vec<Paint>, [u8; quad::BYTES]) {
-      let bounds = floats(&self.host, quad::BOUNDS);
+   ) -> (Vec<Paint>, Quad) {
       let add = |list: &[&[Prop]]| {
          list
             .iter()
-            .filter_map(|props| addition(bounds, props, px, shape))
+            .filter_map(|props| addition(&self.host, props, px, shape))
             .flat_map(|(quad, text)| std::iter::once(Paint::Quad(quad)).chain(text))
             .collect::<Vec<_>>()
       };
@@ -347,8 +350,9 @@ impl Plan<'_> {
       match paints.pop() {
          Some(Paint::Quad(last)) => (paints, last),
          last => {
-            let mut empty = [0; quad::BYTES];
-            put(&mut empty, quad::BOUNDS, [bounds[0], bounds[1], 0.0, 0.0]);
+            let [x, y, ..] = self.host.bounds();
+            let mut empty = Quad::empty(self.host.shape);
+            empty.set(self.host.shape.bounds, [x, y, 0.0, 0.0]);
             (paints.into_iter().chain(last).collect(), empty)
          },
       }
@@ -364,7 +368,7 @@ impl Paint {
       match self {
          // SAFETY: `paint_quad(window, &PaintQuad)`.
          Self::Quad(quad) => unsafe {
-            HOOKS[QUAD].pass(&Call::new([window, quad.as_ptr() as usize], []));
+            HOOKS[QUAD].pass(&Call::new([window, quad.bytes.as_ptr() as usize], []));
          },
          Self::Glyphs {
             color,
@@ -387,25 +391,26 @@ impl Paint {
    }
 }
 
-/// A rectangle a rule adds to an element painted in `host`, placed as CSS
+/// A rectangle a rule adds to an element painted as `host`, placed as CSS
 /// places an absolutely positioned box, and its text. A rectangle with text
 /// is as large as its text and padding where the rule neither gives a size
 /// nor holds both sides. Unsaid, its text is white, 14 pixels, in the
 /// system's font. `None` while the text cannot be shaped.
 fn addition(
-   host: Floats,
+   host: &Quad,
    props: &[Prop],
    px: &impl Fn(&Len) -> Option<f32>,
    shape: &dyn Fn(&Label<'_>) -> Option<Rc<Shaped>>,
-) -> Option<([u8; quad::BYTES], Option<Paint>)> {
-   let [x, y, width, height] = host;
+) -> Option<(Quad, Option<Paint>)> {
+   let bounds = host.bounds();
+   let [x, y, width, height] = bounds;
    let of = |len: &Len, extent: f32| {
       match len.now(1.0, &[]) {
          Some(Len::Fraction(part)) => Some(part * extent),
          _ => px(len),
       }
    };
-   let mut added = [0; quad::BYTES];
+   let mut added = Quad::empty(host.shape);
    let (mut insets, mut size, mut padding) = ([None; 4], [None; 2], [0.0; 4]);
    let mut text = Label::of(props);
    text.size = px(&Len::Px(text.size)).unwrap_or(text.size);
@@ -420,7 +425,7 @@ fn addition(
          },
          Prop::Size(Sizes::Size, axis, len) => {
             let axis = usize::from(*axis == Axis::Height);
-            size[axis] = of(len, host[2 + axis]);
+            size[axis] = of(len, bounds[2 + axis]);
          },
          Prop::FontSize(said) => text.size = px(said).unwrap_or(text.size),
          Prop::LineHeight(said) => line_height = px(said),
@@ -446,7 +451,7 @@ fn addition(
    }
    let ((x, width), (y, height)) =
       (span(x, width, left, right, size[0]), span(y, height, top, bottom, size[1]));
-   put(&mut added, quad::BOUNDS, [x, y, width, height]);
+   added.set(host.shape.bounds, [x, y, width, height]);
    let glyphs = line.map(|(line, shaped)| {
       let left = x + padding[3];
       let baseline = y + padding[0] + (line - shaped.ascent - shaped.descent) / 2.0 + shaped.ascent;
@@ -497,66 +502,101 @@ fn within(inner: Floats, outer: Floats) -> bool {
       && y + height <= outer[1] + outer[3] + SLACK
 }
 
-fn floats(bytes: &[u8; quad::BYTES], at: usize) -> Floats {
-   std::array::from_fn(|index| {
-      let word = bytes[at + index * 4..at + index * 4 + 4].try_into().unwrap_or_default();
-      f32::from_ne_bytes(word)
-   })
+/// A copy of a `PaintQuad`, its parts where `shape` has them.
+#[derive(Clone, Copy)]
+struct Quad {
+   bytes: [u8; layout::PAINT_QUAD_CAP],
+   shape: &'static QuadShape,
 }
 
-fn put(bytes: &mut [u8; quad::BYTES], at: usize, value: Floats) {
-   for (index, float) in value.iter().enumerate() {
-      bytes[at + index * 4..at + index * 4 + 4].copy_from_slice(&float.to_ne_bytes());
+impl Quad {
+   const fn empty(shape: &'static QuadShape) -> Self {
+      Self {
+         bytes: [0; layout::PAINT_QUAD_CAP],
+         shape,
+      }
    }
-}
 
-fn filled(bytes: &[u8; quad::BYTES]) -> bool {
-   bytes[quad::BACKGROUND..quad::BACKGROUND + 4] != [0; 4] || floats(bytes, quad::SOLID)[3] > 0.0
-}
+   /// # Safety
+   /// `at` points to a `PaintQuad` of `shape`.
+   const unsafe fn read(at: *const u8, shape: &'static QuadShape) -> Self {
+      let mut quad = Self::empty(shape);
+      // SAFETY: the caller's quad, `shape.bytes` long, which the locator
+      // checked fits the copy.
+      unsafe { std::ptr::copy_nonoverlapping(at, quad.bytes.as_mut_ptr(), shape.bytes) };
+      quad
+   }
 
-fn bordered(bytes: &[u8; quad::BYTES]) -> bool {
-   floats(bytes, quad::BORDER_WIDTHS).iter().any(|&width| width > 0.0)
+   fn get(&self, at: usize) -> Floats {
+      std::array::from_fn(|index| {
+         let word = self.bytes[at + index * 4..at + index * 4 + 4].try_into().unwrap_or_default();
+         f32::from_ne_bytes(word)
+      })
+   }
+
+   fn set(&mut self, at: usize, value: Floats) {
+      for (index, float) in value.iter().enumerate() {
+         self.bytes[at + index * 4..at + index * 4 + 4].copy_from_slice(&float.to_ne_bytes());
+      }
+   }
+
+   fn bounds(&self) -> Floats {
+      self.get(self.shape.bounds)
+   }
+
+   fn filled(&self) -> bool {
+      let background = self.shape.background;
+      self.bytes[background..background + 4] != [0; 4] || self.get(self.shape.solid())[3] > 0.0
+   }
+
+   fn bordered(&self) -> bool {
+      self.get(self.shape.border_widths).iter().any(|&width| width > 0.0)
+   }
 }
 
 /// A rectangle's own declaration: its parts are all the rule's, so none
 /// waits for the quad to have it.
-fn restyle_added(bytes: &mut [u8; quad::BYTES], prop: &Prop, px: &impl Fn(&Len) -> Option<f32>) {
+fn restyle_added(quad: &mut Quad, prop: &Prop, px: &impl Fn(&Len) -> Option<f32>) {
+   let shape = quad.shape;
    match prop {
-      Prop::Background(color) => put(bytes, quad::SOLID, color_to_hsla(*color, None)),
-      Prop::BorderColor(color) => put(bytes, quad::BORDER_COLOR, color_to_hsla(*color, None)),
+      Prop::Background(color) => quad.set(shape.solid(), color_to_hsla(*color, None)),
+      Prop::BorderColor(color) => quad.set(shape.border_color, color_to_hsla(*color, None)),
       Prop::Edge(Edges::BorderWidth | Edges::Radius, side, len) => {
          let at = if matches!(prop, Prop::Edge(Edges::Radius, ..)) {
-            quad::CORNER_RADII
+            shape.corner_radii
          } else {
-            quad::BORDER_WIDTHS
+            shape.border_widths
          };
-         let mut values = floats(bytes, at);
+         let mut values = quad.get(at);
          set(&mut values, *side, px(len));
-         put(bytes, at, values);
+         quad.set(at, values);
       },
       _ => {},
    }
 }
 
-/// One `::box` declaration on a `PaintQuad`. An element paints its
-/// background and its border as separate quads, the border after its
-/// children, so a property changes only a quad that has that part.
-fn restyle(bytes: &mut [u8; quad::BYTES], prop: &Prop, px: &impl Fn(&Len) -> Option<f32>) {
+/// One `::box` declaration on a `PaintQuad`, Discord's `host` as it came. An
+/// element paints its background and its border as separate quads, the
+/// border after its children, so a property changes only a quad that has
+/// that part. A tint takes Discord's color, whatever rules wrote before it.
+fn restyle(quad: &mut Quad, host: &Quad, prop: &Prop, px: &impl Fn(&Len) -> Option<f32>) {
    match prop {
-      Prop::Background(_) if filled(bytes) => {
-         bytes[quad::BACKGROUND..quad::BOUNDS].fill(0);
-         restyle_added(bytes, prop, px);
+      Prop::Background(_) if quad.filled() => {
+         let background = quad.shape.background;
+         quad.bytes[background..background + layout::BACKGROUND].fill(0);
+         restyle_added(quad, prop, px);
       },
       Prop::BackgroundTint(color) => {
-         let under = floats(bytes, quad::SOLID);
-         if bytes[quad::BACKGROUND..quad::BACKGROUND + 4] == [0; 4] && under[3] > 0.0 {
-            put(bytes, quad::SOLID, tint(under, *color));
+         let (background, solid) = (host.shape.background, host.shape.solid());
+         let under = host.get(solid);
+         if host.bytes[background..background + 4] == [0; 4] && under[3] > 0.0 {
+            quad.set(solid, tint(under, *color));
          }
       },
-      Prop::BorderColor(_) | Prop::Edge(Edges::BorderWidth, ..) if bordered(bytes) => {
-         restyle_added(bytes, prop, px);
+      Prop::BorderColor(_) | Prop::Edge(Edges::BorderWidth, ..) if quad.bordered() => {
+         restyle_added(quad, prop, px);
       },
-      Prop::Edge(Edges::Radius, ..) => restyle_added(bytes, prop, px),
+      Prop::Edge(Edges::Radius, ..) => restyle_added(quad, prop, px),
       _ => {},
    }
 }
@@ -585,12 +625,21 @@ mod tests {
       assert_eq!(memo.rules, Vec::<u32>::new());
    }
 
-   fn quad(background: Floats, widths: Floats) -> [u8; quad::BYTES] {
-      let mut bytes = [0; quad::BYTES];
-      put(&mut bytes, quad::SOLID, background);
-      put(&mut bytes, quad::BORDER_WIDTHS, widths);
-      put(&mut bytes, quad::CORNER_RADII, [8.0; 4]);
-      bytes
+   fn quad(background: Floats, widths: Floats) -> Quad {
+      // As `paints` reads it on 2498 and 2.0.100805.
+      const SHAPE: QuadShape = QuadShape {
+         background:    0x4,
+         bounds:        0x4C,
+         corner_radii:  0x5C,
+         border_widths: 0x6C,
+         border_color:  0x7C,
+         bytes:         0x8C,
+      };
+      let mut quad = Quad::empty(&SHAPE);
+      quad.set(quad.shape.solid(), background);
+      quad.set(quad.shape.border_widths, widths);
+      quad.set(quad.shape.corner_radii, [8.0; 4]);
+      quad
    }
 
    #[test]
@@ -608,21 +657,28 @@ mod tests {
       let square = square.collect::<Vec<_>>();
       let mut background = quad([0.0, 0.0, 0.1, 1.0], [0.0; 4]);
       let mut border = quad([0.0; 4], [1.0; 4]);
-      let mut tinted_background = quad([0.5, 0.5, 0.5, 0.5], [0.0; 4]);
-      restyle(&mut tinted_background, &tinted, &px);
-      for bytes in [&mut background, &mut border] {
+      let host = quad([0.5, 0.5, 0.5, 0.5], [0.0; 4]);
+      let mut tinted_background = host;
+      let blue = Color::rgba(0, 0, 255, 64);
+      for prop in [&tinted, &white, &Prop::BackgroundTint(blue)] {
+         restyle(&mut tinted_background, &host, prop, &px);
+      }
+      for quad in [&mut background, &mut border] {
+         let host = *quad;
          for prop in [&tinted, &white, &red].into_iter().chain(&square) {
-            restyle(bytes, prop, &px);
+            restyle(quad, &host, prop, &px);
          }
       }
-      assert_eq!(floats(&background, quad::SOLID), color_to_hsla(Color::rgb(255, 255, 255), None));
-      let [hue, saturation, lightness, alpha] = color_to_hsla(Color::rgba(255, 0, 0, 128), None);
-      assert_eq!(floats(&tinted_background, quad::SOLID), [hue, saturation, lightness, 0.5 * alpha]);
-      assert_eq!(floats(&background, quad::BORDER_COLOR), [0.0; 4], "no border to color");
-      assert_eq!(floats(&border, quad::SOLID), [0.0; 4], "no background to fill");
-      assert_eq!(floats(&border, quad::BORDER_COLOR), color_to_hsla(Color::rgb(255, 0, 0), None));
-      assert_eq!(floats(&background, quad::CORNER_RADII), [0.0; 4]);
-      assert_eq!(floats(&border, quad::CORNER_RADII), [0.0; 4]);
+      let shape = background.shape;
+      let white = color_to_hsla(Color::rgb(255, 255, 255), None);
+      assert_eq!(background.get(shape.solid()), white);
+      let blue = color_to_hsla(blue, None);
+      assert_eq!(tinted_background.get(shape.solid()), [blue[0], blue[1], blue[2], 0.5 * blue[3]]);
+      assert_eq!(background.get(shape.border_color), [0.0; 4], "no border to color");
+      assert_eq!(border.get(shape.solid()), [0.0; 4], "no background to fill");
+      assert_eq!(border.get(shape.border_color), color_to_hsla(Color::rgb(255, 0, 0), None));
+      assert_eq!(background.get(shape.corner_radii), [0.0; 4]);
+      assert_eq!(border.get(shape.corner_radii), [0.0; 4]);
    }
 
    /// The cache of shaped labels knows a text by its address, so each paint
