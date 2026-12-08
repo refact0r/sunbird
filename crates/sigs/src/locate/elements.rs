@@ -51,6 +51,9 @@ pub struct ElementLayout {
    /// `Option<ElementId>` in `Interactivity`, `0xFF` when `None`.
    pub element_id:      usize,
    pub id_stack:        IdStack,
+   /// The tag, an `ElementId`'s first byte, and the name's place of its
+   /// `Name(SharedString)` and `NamedInteger(SharedString, u64)`.
+   pub names:           [(u8, usize); 2],
 }
 
 /// Where a `Div` keeps its styles in its `Interactivity`.
@@ -143,8 +146,112 @@ pub fn element_layout(ix: &Index<'_>) -> Found<ElementLayout> {
          children_layout: children.start,
          element_id,
          id_stack,
+         names: names(ix)?,
       })
    })
+}
+
+/// [`ElementLayout::names`], off `ElementId`'s derived `Debug`, of which each
+/// codegen unit has a copy. It jumps by the tag to a case that takes its
+/// fields' places in the `ElementId` and loads the variant's name.
+fn names(ix: &Index<'_>) -> Found<[(u8, usize); 2]> {
+   let copies = ix.literal(b"NamedInteger");
+   let found = copies.iter().filter_map(|func| debug_names(ix, func));
+   only(found.collect(), "ElementId's Debug")
+}
+
+fn debug_names(ix: &Index<'_>, func: &Func<'_>) -> Option<[(u8, usize); 2]> {
+   // Longest first, since the others start with the last.
+   const NAMES: [&[u8]; 3] = [b"NamedInteger", b"NamedChild", b"Name"];
+   let (this, first) = (ix.isa.arg(0)?, ix.isa.arg(3)?);
+   let mut found = [None; 2];
+   let mut case = *func;
+   for (tag, start) in (0..).zip(cases(ix, func)?) {
+      case.start = start;
+      let mut fields = Vec::new();
+      let mut variant = None;
+      let mut lent = true;
+      for step in case.flat_steps() {
+         match step.op {
+            Op::Offset { reg, base, offset } if lent && base == this => {
+               fields.push((reg, usize::try_from(offset).ok()?));
+            },
+            Op::Addr { target, .. } if variant.is_none() => {
+               variant = NAMES
+                  .into_iter()
+                  .find(|name| ix.image.read(target, name.len()) == Some(*name));
+            },
+            Op::Call(_) | Op::Jump(_) | Op::Ret => break,
+            _ => {},
+         }
+         lent &= step.writes & 1 << this == 0;
+      }
+      // `debug_tuple_field2_finish` takes the first of two fields as it is, the
+      // last and an only one through a reference on the stack.
+      let (place, field) = match (variant, &fields[..]) {
+         (Some(b"Name"), [field]) => (0, Some(field)),
+         (Some(b"NamedInteger"), fields) => (1, fields.iter().find(|field| field.0 == first)),
+         _ => continue,
+      };
+      if let Some(&(_, at)) = field {
+         found[place].get_or_insert((tag, at));
+      }
+   }
+   let [name, named_integer] = found;
+   Some([name?, named_integer?])
+}
+
+/// Where `func` jumps to for each value of its first argument's first byte,
+/// through a table: of bytes from the table itself, or, where an entry is
+/// narrower, as on arm64, of instructions from a case whose address is loaded
+/// too. Nothing says where the table ends, so what follows it can add cases
+/// after the real ones.
+fn cases(ix: &Index<'_>, func: &Func<'_>) -> Option<Vec<usize>> {
+   let this = ix.isa.arg(0)?;
+   let mut head = func.steps();
+   head.truncate(head.iter().position(flow::jumps_away)?);
+   let tag = head.iter().find_map(|step| {
+      match step.op {
+         Op::Load {
+            reg,
+            base,
+            offset: 0,
+            size: 1,
+         } if base == this => Some(reg),
+         _ => None,
+      }
+   })?;
+   let (table, width) = head.iter().find_map(|step| {
+      match step.op {
+         Op::LoadIndexed {
+            base, index, size, ..
+         } if index == tag => Some((base, size.into())),
+         _ => None,
+      }
+   })?;
+   // An `adrp`'s page comes before the address its `add` completes.
+   let loaded = |in_table: bool| {
+      head.iter().rev().find_map(|step| {
+         match step.op {
+            Op::Addr { reg, target } if (reg == table) == in_table => Some(target),
+            _ => None,
+         }
+      })
+   };
+   let (table, near) = (loaded(true)?, loaded(false));
+   let mut cases = Vec::new();
+   loop {
+      let case = match *ix.image.read(table + cases.len() * width, width)? {
+         [ahead] => near? + 4 * usize::from(ahead),
+         [low, high] => near? + 4 * usize::from(u16::from_le_bytes([low, high])),
+         [a, b, c, d] => table.checked_add_signed(i32::from_le_bytes([a, b, c, d]) as isize)?,
+         _ => return None,
+      };
+      if !(func.start..func.end).contains(&case) || cases.contains(&case) {
+         return Some(cases);
+      }
+      cases.push(case);
+   }
 }
 
 /// `with_image_cache(window, &Option<AnyImageCache>, closure)`: the
@@ -711,12 +818,14 @@ pub(super) mod tests {
 
    use phoenix_hook::image::{
       Format,
+      FunctionStarts,
       Image,
       Segment,
    };
 
    use super::{
       IdStack,
+      debug_names,
       id_stack,
       pair,
       refine_copies,
@@ -788,6 +897,40 @@ pub(super) mod tests {
       };
       assert_eq!(id_stack(0x3C08, 0x20, 0x3710), Some(stack));
       assert_eq!(id_stack(0x3C08, 0x21, 0x3710), None);
+   }
+
+   #[test]
+   fn names_are_read_off_a_debug_with_the_tag_from_its_jump_table() {
+      // The table at +0x48 sends tag 0 to `NamedInteger`'s case, 1 to `Name`'s,
+      // and then holds no case; the strings are at +0x4C and +0x58, and the list
+      // of function starts at +0x5C.
+      const CODE: [u32; 18] = [
+         0x3940_0009, // ldrb w9, [x0]
+         0x1000_022A, // adr x10, table
+         0x1000_008B, // adr x11, Name's case
+         0x3869_694C, // ldrb w12, [x10, x9]
+         0x8B0C_096B, // add x11, x11, x12, lsl #2
+         0xD61F_0160, // br x11
+         0x9100_2009, // add x9, x0, #8
+         0xF900_07E9, // str x9, [sp, #8]
+         0x1000_01C1, // adr x1, "Name"
+         0x5280_0082, // mov w2, #4
+         0xD65F_03C0, // ret
+         0x9100_2009, // add x9, x0, #8
+         0xF900_07E9, // str x9, [sp, #8]
+         0x1000_00C1, // adr x1, "NamedInteger"
+         0x9100_4003, // add x3, x0, #16
+         0x5280_0182, // mov w2, #12
+         0xD65F_03C0, // ret
+         0xD503_201F, // nop
+      ];
+      let mut bytes = CODE.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>();
+      bytes.extend(b"\x05\0\xFF\xFFNamedIntegerName\x04");
+      let mut image = image(Format::MachO, bytes);
+      image.function_starts = Some(FunctionStarts::new(BASE + 0x5C, 1, BASE - 4));
+      let ix = Index::new(&image, Isa::Aarch64);
+      let names = |at| debug_names(&ix, &ix.func(at).expect("a function"));
+      assert_eq!(names(BASE), Some([(1, 8), (0, 16)]));
    }
 
    #[test]

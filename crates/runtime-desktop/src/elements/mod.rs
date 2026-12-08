@@ -195,16 +195,16 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    }
    let found = (|| {
-      let fade = crate::located::SCALE_FADE.get(ix)?.layout;
+      let layout = crate::located::ELEMENT_LAYOUT.get(ix)?;
       Ok::<_, String>(Found {
-         layout: crate::located::ELEMENT_LAYOUT.get(ix)?,
+         layout,
          styles: crate::located::ELEMENT_STYLES.get(ix)?,
          gpui:   crate::gpui::layout().ok_or("GPUI layouts did not decode")?,
          paints: crate::located::ELEMENT_PAINTS.get(ix)?,
          text:   crate::located::ELEMENT_LABELS.get(ix).map_err(|why| label::stop(&why)).ok(),
          nodes:  crate::located::ELEMENT_NODES.get(ix)?,
          svg:    crate::located::ELEMENT_SVG.get(ix)?,
-         names:  path::Names::new((fade.element_id_tag, fade.element_id_str), image),
+         names:  path::Names::new(layout.names, image),
       })
    })();
    if let Err(err) = found.and_then(|found| attach(image, FOUND.get_or_init(|| found))) {

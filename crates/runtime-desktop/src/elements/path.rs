@@ -22,20 +22,18 @@ const LONGEST: usize = 512;
 /// Where an `ElementId` holds a name, and where a static name can be.
 #[derive(Clone, Copy)]
 pub struct Names {
-   /// The tag and the name's place of `ElementId::Name(SharedString)`,
-   /// pinned, and of `ElementId::NamedInteger(SharedString, u64)`, which
-   /// Sunbird's scale fade locator decodes.
+   /// The variants that start with a name: `ElementLayout::names`.
    variants: [(u8, usize); 2],
    /// Discord's image, where a `&'static str` lies.
    image:    (usize, usize),
 }
 
 impl Names {
-   pub fn new(named_integer: (u8, usize), image: &Image<'_>) -> Self {
+   pub fn new(variants: [(u8, usize); 2], image: &Image<'_>) -> Self {
       let ends = image.segments.iter().map(|segment| (segment.addr, segment.addr + segment.bytes.len()));
       let image = ends.reduce(|(start, end), (from, to)| (start.min(from), end.max(to))).unwrap_or_default();
       Self {
-         variants: [(2, 8), named_integer],
+         variants,
          image,
       }
    }

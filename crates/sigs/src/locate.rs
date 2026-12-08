@@ -1433,11 +1433,12 @@ pub const LOCATORS: &[Locator] = &[
          on_elements_target(ix, || {
             let found = elements::element_layout(ix)?;
             Ok(format!(
-               "div {}, children {}, id +{:#x}, {:x?}",
+               "div {}, children {}, id +{:#x}, {:x?}, names {:x?}",
                hookable(ix, found.div_layout)?,
                hookable(ix, found.children_layout)?,
                found.element_id,
-               found.id_stack
+               found.id_stack,
+               found.names
             ))
          })
       },
