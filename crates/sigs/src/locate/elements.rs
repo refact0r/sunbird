@@ -8,6 +8,7 @@ use crate::{
       Func,
       Index,
       Op,
+      Reg,
       Step,
       Value,
       flow::{
@@ -28,6 +29,7 @@ use crate::{
       one_decoded,
       passes_on,
       seeded_steps,
+      selectable::holders,
       svg::svg_builders,
    },
    one,
@@ -39,8 +41,9 @@ use crate::{
 pub struct ElementLayout {
    /// `Window::with_image_cache` around `Div::request_layout`'s body:
    /// `(window, _, closure)`, the closure's first word the `Div`; the window
-   /// is checked where a caller pushes the ID, the rest is not. The `Div`'s own
-   /// element ID is on the window's stack by then and its style not yet read.
+   /// is followed from where the ID is pushed, the rest is not checked. The
+   /// `Div`'s own element ID is on the window's stack by then and its style
+   /// not yet read.
    pub div_layout:      usize,
    /// `SmallVec<[LayoutId; 2]>::extend` over a `Div`'s children:
    /// `(out, &[first, end, window, app])`, one [`layout::ANY_ELEMENT`] each.
@@ -74,9 +77,14 @@ pub struct IdStack {
    pub entry:    usize,
 }
 
-/// The most single-caller closures looked through between `Div`'s layout and
-/// its children's, of which builds 2498 and 2.0.100805 have five.
+/// The most single-caller functions looked through between `Div`'s layout
+/// and its children's, of which builds 2498 and 2.0.100805 have five on
+/// macOS and 2498 six on Linux.
 const CLOSURES: usize = 8;
+
+/// The instructions [`takes_children`] reads, enough for an x86 prologue's
+/// pushes before the iterator's loads.
+const CHILDREN_HEAD: usize = 24;
 
 /// The panic of GPUI's `Drawable::request_layout`, which lays out `Div` and
 /// `Stateful<Div>` through the function [`element_layout`] finds. Each
@@ -88,44 +96,118 @@ const REQUEST_LAYOUT: &[u8] = b"must call request_layout only once";
 /// The children's layout is the one `extend` that takes a four-word iterator
 /// (`IterMut<AnyElement>`, window, app), steps by `AnyElement` and calls each
 /// element's `request_layout` through its vtable, with an inline capacity of
-/// two. Each closure above it is generic over its caller and so has one
-/// caller, up to `with_image_cache`, whose closure is `Div::request_layout`'s
-/// own, so every caller lays out a `Div`. The callers that inline that
-/// `request_layout` push the element's ID before it and pop it after, the
-/// others leave that to theirs; one panics with [`REQUEST_LAYOUT`], which a
-/// newer build formats in a cold function two calls away.
+/// two. Each function above it is generic over its caller and so has one
+/// caller, up to `Div::request_layout`, or `with_image_cache` where that is
+/// inlined, as on macOS, so every caller lays out a `Div`. The
+/// `Drawable::request_layout`s among them push the element's ID before it and
+/// pop it after, the others leave that to theirs; one panics with
+/// [`REQUEST_LAYOUT`], which a newer build formats in a cold function two
+/// calls away. The window is followed from the push down to
+/// `with_image_cache`, the first function to take it first.
 pub fn element_layout(ix: &Index<'_>) -> Found<ElementLayout> {
    let candidates = ix
-      .heads(16, |head| takes_children(ix, head))
+      .heads(CHILDREN_HEAD, |head| takes_children(ix, head))
       .filter(|func| steps_by_children(ix, func));
    one_decoded("children layout", candidates.iter(), |children| {
-      let mut div = *children;
+      let mut chain = vec![*children];
       for _ in 0..CLOSURES {
-         let callers = div.callers();
-         if callers.len() != 1 {
+         let Ok(caller) = chain[chain.len() - 1].callers().one("caller") else {
             break;
-         }
-         div = callers.one("closure caller")?;
+         };
+         chain.push(caller);
       }
-      let pushes = div
+      let top = chain[chain.len() - 1];
+      let pushes = top
          .callers()
          .iter()
-         .filter_map(|caller| id_push(ix, caller, div.start).ok())
+         .filter_map(|caller| id_push(ix, caller, top.start).ok())
          .collect::<Vec<_>>();
-      let (element_id, id_stack) = only(pushes, "element ID push")?;
-      let panics = ix.literal(REQUEST_LAYOUT).iter().map(|func| func.start).collect::<Vec<_>>();
-      if !div.callers().iter().any(|caller| panics_within(ix, caller.start, &panics, 2)) {
+      let (element_id, id_stack, window) = only(pushes, "element ID push")?;
+      let panics = ix
+         .literal(REQUEST_LAYOUT)
+         .iter()
+         .map(|func| func.start)
+         .collect::<Vec<_>>();
+      if !top
+         .callers()
+         .iter()
+         .any(|caller| panics_within(ix, caller.start, &panics, 2))
+      {
          return Err("no Drawable::request_layout calls the div layout".to_owned());
       }
-      passes_on(ix, &div)?;
+      let div_layout = window_first(ix, &chain, window)?;
+      passes_on(ix, &ix.func(div_layout)?)?;
       passes_on(ix, children)?;
       Ok(ElementLayout {
-         div_layout: div.start,
+         div_layout,
          children_layout: children.start,
          element_id,
          id_stack,
       })
    })
+}
+
+/// `with_image_cache(window, &Option<AnyImageCache>, closure)`: the
+/// outermost of `chain`, innermost first, to take the window as its first
+/// argument, following it from the outermost, which takes it as argument
+/// `window`. It tests the option behind its second argument, where
+/// `with_optional_element_state`, of the same arity, tests the pointer it
+/// gets.
+fn window_first(ix: &Index<'_>, chain: &[Func<'_>], mut window: usize) -> Found<usize> {
+   for pair in chain.windows(2).rev() {
+      let [inner, outer] = pair else {
+         unreachable!("windows of two");
+      };
+      if window == 0 {
+         return if reads_option(ix, outer) {
+            Ok(outer.start)
+         } else {
+            Err(format!(
+               "{:#x} takes the window first but reads no option",
+               outer.start
+            ))
+         };
+      }
+      let steps = outer.steps();
+      let reg = ix.isa.arg(window).ok_or("the window comes on the stack")?;
+      window = passed(ix, &steps, &holders(ix.isa, &steps, reg), inner.start)?;
+   }
+   Err("no function above the children's layout takes the window first".to_owned())
+}
+
+/// Whether `func`'s head reads what its second argument points to.
+fn reads_option(ix: &Index<'_>, func: &Func<'_>) -> bool {
+   const HEAD: usize = 24;
+   let Some(arg) = ix.isa.arg(1) else {
+      return false;
+   };
+   let steps = func.head(HEAD);
+   let carriers = holders(ix.isa, &steps, arg);
+   steps.iter().zip(carriers).any(|(step, set)| {
+      match step.op {
+         Op::Load {
+            base, offset: 0, ..
+         }
+         | Op::CmpMem {
+            base, offset: 0, ..
+         } => set & 1 << base != 0,
+         _ => false,
+      }
+   })
+}
+
+/// The one argument `callee` gets `held` as, per step the registers carrying
+/// it.
+fn passed(ix: &Index<'_>, steps: &[Step], held: &[u32], callee: usize) -> Found<usize> {
+   let gets = steps
+      .iter()
+      .zip(held)
+      .filter(|(step, _)| step.op == Op::Call(callee))
+      .flat_map(|(_, &set)| {
+         (0..8).filter(move |&arg| ix.isa.arg(arg).is_some_and(|reg| set & 1 << reg != 0))
+      })
+      .collect();
+   only(gets, &format!("the window {callee:#x} gets"))
 }
 
 /// Whether `func` panics with one of `panics`, the functions that load its
@@ -230,38 +312,17 @@ fn hover_slot(ix: &Index<'_>, style: usize, cursor: usize) -> Found<usize> {
 /// Opens by loading `[first, end]` and `[window, app]` from its second
 /// argument.
 fn takes_children(ix: &Index<'_>, head: &[Step]) -> bool {
-   let Some(iter) = ix.isa.arg(1) else {
-      return false;
-   };
-   let pair = |at| {
-      head.iter().any(|step| {
-         let Op::LoadPair { base, offset, size: 8, .. } = step.op else {
-            return false;
-         };
-         base == iter && offset == at
-      })
-   };
-   pair(0) && pair(16)
+   ix.isa
+      .arg(1)
+      .is_some_and(|iter| pair(head, iter, 0).is_some() && pair(head, iter, 16).is_some())
 }
 
 /// Steps through the children one `AnyElement` at a time, loads each one's
-/// `request_layout` from its vtable, and checks an inline capacity of two.
+/// object and vtable, from which it calls `request_layout`, and checks an
+/// inline capacity of two.
 fn steps_by_children(ix: &Index<'_>, func: &Func<'_>) -> bool {
-   let Some(iter) = ix.isa.arg(1) else {
-      return false;
-   };
    let steps = func.steps();
-   let Some(first) = steps.iter().find_map(|step| {
-      match step.op {
-         Op::LoadPair {
-            regs: [first, _],
-            base,
-            offset: 0,
-            size: 8,
-         } if base == iter => Some(first),
-         _ => None,
-      }
-   }) else {
+   let Some([first, _]) = ix.isa.arg(1).and_then(|iter| pair(&steps, iter, 0)) else {
       return false;
    };
    let stride = isize::try_from(layout::ANY_ELEMENT).unwrap_or(isize::MAX);
@@ -269,10 +330,26 @@ fn steps_by_children(ix: &Index<'_>, func: &Func<'_>) -> bool {
       .iter()
       .filter(|step| step.op == Op::Offset { reg: first, base: first, offset: stride })
       .count();
-   let vtables = steps
+   let loaded = steps
       .iter()
-      .filter(|step| {
-         matches!(step.op, Op::LoadPair { base, offset: 8, size: 8, .. } if base == first)
+      .position(|step| {
+         matches!(step.op, Op::Load { reg, offset: 0, .. } | Op::LoadPair { regs: [reg, _], offset: 0, .. } if reg == first)
+      })
+      .map_or(steps.len(), |at| at + 1);
+   let rest = &steps[loaded..];
+   let held = holders(ix.isa, rest, first);
+   let vtables = (0..rest.len())
+      .filter(|&at| {
+         let near = &rest[at..rest.len().min(at + 2)];
+         match near[0].op {
+            Op::Load {
+               base, offset: 8, ..
+            }
+            | Op::LoadPair {
+               base, offset: 8, ..
+            } => (base == first || held[at] & 1 << base != 0) && pair(near, base, 8).is_some(),
+            _ => false,
+         }
       })
       .count();
    let inline_two = steps
@@ -281,37 +358,80 @@ fn steps_by_children(ix: &Index<'_>, func: &Func<'_>) -> bool {
    steps_by >= 2 && vtables >= 2 && inline_two
 }
 
-/// In a `Div`'s `request_layout`, which calls `layout` with the window it
-/// takes: the `Option<ElementId>` it tests for `None` before pushing it, and
-/// the window's ID stack it pops after.
-fn id_push(ix: &Index<'_>, caller: &Func<'_>, layout: usize) -> Found<(usize, IdStack)> {
-   let isa = ix.isa;
-   let (Some(window), Some(first)) = (isa.arg(1), isa.arg(0)) else {
-      return Err("no argument registers".to_owned());
+/// The registers two words at `offset` from `base` are loaded into: one
+/// `ldp`, or a load of each while `base` still holds what it held first.
+fn pair(steps: &[Step], base: Reg, offset: isize) -> Option<[Reg; 2]> {
+   let live = steps
+      .iter()
+      .position(|step| step.writes & 1 << base != 0)
+      .map_or(steps.len(), |at| at + 1);
+   let steps = &steps[..live];
+   let load = |at| {
+      steps.iter().find_map(|step| {
+         match step.op {
+            Op::Load {
+               reg,
+               base: from,
+               offset,
+               size: 8,
+            } if from == base && offset == at => Some(reg),
+            _ => None,
+         }
+      })
    };
+   steps
+      .iter()
+      .find_map(|step| {
+         match step.op {
+            Op::LoadPair {
+               regs,
+               base: from,
+               offset: at,
+               size: 8,
+            } if from == base && at == offset => Some(regs),
+            _ => None,
+         }
+      })
+      .or_else(|| Some([load(offset)?, load(offset + 8)?]))
+}
+
+/// In `Drawable::request_layout`, which calls `layout` with the window it
+/// takes: the `Option<ElementId>` it tests for `None` before pushing it, the
+/// window's ID stack it pops after, and the argument `layout` takes the
+/// window as.
+fn id_push(ix: &Index<'_>, caller: &Func<'_>, layout: usize) -> Found<(usize, IdStack, usize)> {
+   let isa = ix.isa;
+   let window = isa.arg(1).ok_or("no argument registers")?;
    let steps = caller.steps();
-   let mut holds_window = vec![0u32; steps.len()];
-   let mut index = 0;
-   let mut calls_layout = false;
-   flow::follow(isa, &steps, window, |step, holds| {
-      holds_window[index] = (0..32).filter(|&reg| holds(reg)).fold(0, |set, reg| set | 1 << reg);
-      calls_layout |= step.op == Op::Call(layout) && holds(first);
-      index += 1;
-   });
-   if !calls_layout {
-      return Err(format!("{:#x} does not lay out with its window", caller.start));
-   }
+   let holds_window = holders(ix.isa, &steps, window);
+   let window_arg = passed(ix, &steps, &holds_window, layout)?;
    let window_base = |at: usize, base: u8| holds_window[at] & 1 << base != 0;
    let element_id = only(
       steps
          .windows(2)
          .filter_map(|pair| {
             match (pair[0].op, pair[1].op) {
-               (Op::Load { reg, base, offset, size: 1 }, Op::Cmp { reg: tested, value: 0xFF })
-                  if reg == tested && base != isa.sp() =>
-               {
-                  usize::try_from(offset).ok()
-               },
+               (
+                  Op::Load {
+                     reg,
+                     base,
+                     offset,
+                     size: 1,
+                  },
+                  Op::Cmp {
+                     reg: tested,
+                     value: 0xFF,
+                  },
+               ) if reg == tested && base != isa.sp() => usize::try_from(offset).ok(),
+               (
+                  Op::CmpMem {
+                     base,
+                     offset,
+                     size: 1,
+                     value: 0xFF,
+                  },
+                  _,
+               ) if base != isa.sp() => usize::try_from(offset).ok(),
                _ => None,
             }
          })
@@ -331,15 +451,25 @@ fn id_push(ix: &Index<'_>, caller: &Func<'_>, layout: usize) -> Found<(usize, Id
          }
       });
       if let (true, Some(inline)) = (window_base(at, base), inline) {
-         for next in near {
-            if let Op::Imm { value: length, .. } = next.op {
-               stacks.extend(id_stack(offset, inline, length));
+         for (next, step) in near.iter().zip(at + 1..) {
+            let length = match next.op {
+               Op::Imm { value, .. } => Some(value),
+               Op::Offset { base, offset, .. } if window_base(step, base) => {
+                  u64::try_from(offset).ok()
+               },
+               _ => None,
+            };
+            // The test may read `capacity < inline + 1` (`cmp 0x21; jb` on
+            // x86-64 2498); `id_stack` keeps the reading whose entries have an
+            // `ElementId`'s size.
+            for inline in [inline, inline.saturating_sub(1)] {
+               stacks.extend(length.and_then(|length| id_stack(offset, inline, length)));
             }
          }
       }
    });
    let id_stack = one("window ID stack", &stacks)?;
-   Ok((element_id, id_stack))
+   Ok((element_id, id_stack, window_arg))
 }
 
 /// A `SmallVec` whose capacity word, read at `capacity`, is compared with
@@ -583,40 +713,108 @@ mod tests {
       Segment,
    };
 
-   use super::refine_copies;
+   use super::{
+      IdStack,
+      id_stack,
+      pair,
+      refine_copies,
+   };
    use crate::index::{
       Index,
       Isa,
+      Step,
       op,
    };
+
+   const BASE: usize = 0x1000;
+
+   fn image(format: Format, bytes: Vec<u8>) -> Image<'static> {
+      Image {
+         path: "test".to_owned(),
+         format,
+         build_id: None,
+         segments: vec![Segment {
+            addr:       BASE,
+            bytes:      Cow::Owned(bytes),
+            executable: true,
+            writable:   false,
+         }],
+         eh_frame_hdr: None,
+         arm_exidx: None,
+         pdata: None,
+         pointer_width: 8,
+         function_starts: None,
+         data_hits: phoenix_hook::image::DataHits::default(),
+      }
+   }
+
+   fn steps(isa: Isa, format: Format, bytes: Vec<u8>) -> Vec<Step> {
+      let end = BASE + bytes.len();
+      op::decode(&image(format, bytes), isa, BASE, end)
+   }
+
+   #[test]
+   fn a_pair_is_one_ldp_or_two_loads_through_the_same_base() {
+      const SYSV: Isa = Isa::X86_64 { win64: false };
+      // ldp x22, x23, [x1]
+      let arm64 = steps(
+         Isa::Aarch64,
+         Format::MachO,
+         0xA940_5C36_u32.to_le_bytes().to_vec(),
+      );
+      assert_eq!(pair(&arm64, 1, 0), Some([22, 23]));
+      // mov rax, [rsi]; mov rcx, [rsi + 8]
+      let x86 = steps(SYSV, Format::Elf, vec![
+         0x48, 0x8B, 0x06, 0x48, 0x8B, 0x4E, 0x08,
+      ]);
+      assert_eq!(pair(&x86, 6, 0), Some([0, 1]));
+      // mov rax, [rsi]; mov rsi, [rsi + 16]; mov rcx, [rsi + 8]: another base
+      let moved = steps(SYSV, Format::Elf, vec![
+         0x48, 0x8B, 0x06, 0x48, 0x8B, 0x76, 0x10, 0x48, 0x8B, 0x4E, 0x08,
+      ]);
+      assert_eq!(pair(&moved, 6, 0), None);
+   }
+
+   #[test]
+   fn an_id_stack_is_read_with_the_inline_count_its_entries_fit() {
+      // x86-64 2498 compares the capacity with 0x21 for 0x20 inline entries.
+      let stack = IdStack {
+         data:     0x3708,
+         capacity: 0x3C08,
+         inline:   0x20,
+         entry:    0x28,
+      };
+      assert_eq!(id_stack(0x3C08, 0x20, 0x3710), Some(stack));
+      assert_eq!(id_stack(0x3C08, 0x21, 0x3710), None);
+   }
 
    #[test]
    fn refine_copies_follow_branches_out_of_line() {
       // A `Style::refine` of the shape builds have: `display` copied in line,
       // `position` in a block after the return, a padding side behind its tag.
       const CODE: [u32; 17] = [
-         0xAA01_03F4, 0xAA00_03F3, 0x3949_DE88, 0x7103_FD1F, 0x5400_0040, 0x3909_BE68, 0x3949_D688,
-         0x7100_091F, 0x5400_00E1, 0xB941_9A88, 0x3100_051F, 0x5400_0060, 0xF940_CE88, 0xF900_A268,
-         0xD65F_03C0, 0x3909_B668, 0x17FF_FFF9,
+         0xAA01_03F4,
+         0xAA00_03F3,
+         0x3949_DE88,
+         0x7103_FD1F,
+         0x5400_0040,
+         0x3909_BE68,
+         0x3949_D688,
+         0x7100_091F,
+         0x5400_00E1,
+         0xB941_9A88,
+         0x3100_051F,
+         0x5400_0060,
+         0xF940_CE88,
+         0xF900_A268,
+         0xD65F_03C0,
+         0x3909_B668,
+         0x17FF_FFF9,
       ];
-      const BASE: usize = 0x1000;
-      let image = Image {
-         path:            "test".to_owned(),
-         format:          Format::MachO,
-         build_id:        None,
-         segments:        vec![Segment {
-            addr:       BASE,
-            bytes:      Cow::Owned(CODE.iter().flat_map(|word| word.to_le_bytes()).collect()),
-            executable: true,
-            writable:   false,
-         }],
-         eh_frame_hdr:    None,
-         arm_exidx:       None,
-         pdata:           None,
-         pointer_width:   8,
-         function_starts: None,
-         data_hits:       phoenix_hook::image::DataHits::default(),
-      };
+      let image = image(
+         Format::MachO,
+         CODE.iter().flat_map(|word| word.to_le_bytes()).collect(),
+      );
       let ix = Index::new(&image, Isa::Aarch64);
       let steps = op::decode(&image, Isa::Aarch64, BASE, BASE + 4 * CODE.len());
       assert_eq!(refine_copies(&ix, steps), [
