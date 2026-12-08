@@ -535,11 +535,18 @@ const fn redraw_desktop(ix: &Index<'_>) -> bool {
       || matches!((ix.isa, ix.image.format), (Isa::Aarch64, Format::MachO))
 }
 
-/// Where element rules run: the only target their locators are checked on.
+/// Where element rules run: the targets their locators are checked on.
 #[cfg(desktop_locators)]
 #[must_use]
 pub const fn elements_target(isa: Isa, format: phoenix_hook::image::Format) -> bool {
-   matches!((isa, format), (Isa::Aarch64, phoenix_hook::image::Format::MachO))
+   matches!(
+      (isa, format),
+      (Isa::Aarch64, phoenix_hook::image::Format::MachO)
+         | (
+            Isa::X86_64 { win64: false },
+            phoenix_hook::image::Format::Elf
+         )
+   )
 }
 
 /// `found` as text where element rules run, and a note elsewhere.

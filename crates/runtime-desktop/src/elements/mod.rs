@@ -191,7 +191,7 @@ thread_local! {
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    if !elements_target(Isa::HOST, image.format) {
       *OFF.lock().unwrap_or_else(PoisonError::into_inner) =
-         Some("element rules need macOS on Apple silicon".to_owned());
+         Some("element rules need macOS on Apple silicon or Linux on x86-64".to_owned());
       return;
    }
    let found = (|| {
