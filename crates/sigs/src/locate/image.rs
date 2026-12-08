@@ -258,7 +258,12 @@ fn takes_cx(ix: &Index<'_>, new: usize) -> Found<bool> {
 /// `App` to an `img` that doesn't take it is harmless and leaving it out of
 /// one that does crashes, so an instruction this can't read, which writes
 /// `reg` and may read it too, counts as reading it.
-fn reads_before_writing(isa: Isa, image: Option<&Image<'_>>, steps: &[Step], reg: Reg) -> bool {
+pub(super) fn reads_before_writing(
+   isa: Isa,
+   image: Option<&Image<'_>>,
+   steps: &[Step],
+   reg: Reg,
+) -> bool {
    for (index, step) in steps.iter().enumerate() {
       let reads = match step.op {
          Op::Move { src, .. } => src == reg,
@@ -282,6 +287,7 @@ fn reads_before_writing(isa: Isa, image: Option<&Image<'_>>, steps: &[Step], reg
                Native::Arm64(Insn::Cbz { rt, .. } | Insn::Tbz { rt, .. }) if rt == reg
             )
          },
+         Op::Other if matches!(step.native, Native::Arm64(Insn::Cset { .. })) => false,
          Op::Other => {
             step.writeback.is_some_and(|(base, _)| base == reg)
                || image

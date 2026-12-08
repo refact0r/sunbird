@@ -5,6 +5,7 @@ use crate::{
    Found,
    index::{
       Index,
+      Native,
       Op,
       Step,
       flow,
@@ -194,7 +195,7 @@ pub fn font_shape(ix: &Index<'_>, line_layout: usize) -> Found<FontShape> {
       .skip_while(|step| !matches!(step.op, Op::Call(callee) if callee == resolve.start))
       .skip(1)
       .take_while(|step| !flow::calls(step))
-      .find_map(before_end)
+      .find_map(|step| before_end(ix, step))
       .ok_or_else(|| format!("{lists:?} compares no font with the last"))?;
    let at = |offset: isize| usize::try_from(offset).map_err(|_| "a field before its struct");
    Ok(FontShape {
@@ -205,11 +206,21 @@ pub fn font_shape(ix: &Index<'_>, line_layout: usize) -> Found<FontShape> {
 }
 
 /// How far from the end of a list `step` reads a word.
-const fn before_end(step: &Step) -> Option<isize> {
-   match step.op {
-      Op::Load {
-         offset, size: 8, ..
-      } if offset < 0 => Some(offset),
-      _ => None,
-   }
+fn before_end(ix: &Index<'_>, step: &Step) -> Option<isize> {
+   let offset = match step.native {
+      Native::X86(iced_x86::Mnemonic::Cmp) => {
+         let code = ix.image.read(step.at, usize::from(step.len))?;
+         let insn = iced_x86::Decoder::new(64, code, iced_x86::DecoderOptions::NONE).decode();
+         insn.memory_displacement64().cast_signed().try_into().ok()?
+      },
+      _ => {
+         match step.op {
+            Op::Load {
+               offset, size: 8, ..
+            } => offset,
+            _ => return None,
+         }
+      },
+   };
+   (offset < 0).then_some(offset)
 }

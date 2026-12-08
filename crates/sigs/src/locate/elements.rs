@@ -706,7 +706,7 @@ fn reads(ix: &Index<'_>, func: &Func<'_>) -> Vec<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
    use std::borrow::Cow;
 
    use phoenix_hook::image::{
@@ -728,9 +728,9 @@ mod tests {
       op,
    };
 
-   const BASE: usize = 0x1000;
+   pub const BASE: usize = 0x1000;
 
-   fn image(format: Format, bytes: Vec<u8>) -> Image<'static> {
+   pub fn image(format: Format, bytes: Vec<u8>) -> Image<'static> {
       Image {
          path: "test".to_owned(),
          format,

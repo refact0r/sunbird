@@ -9,10 +9,18 @@ use std::collections::{
 use crate::{
    index::{
       Index,
+      Native,
       Op,
       Reg,
       Step,
       flow,
+   },
+   locate::{
+      paint::{
+         Float,
+         float,
+      },
+      selectable,
    },
 };
 
@@ -211,7 +219,8 @@ impl Trace {
       for (reg, value) in state.regs[..FLOATS].iter_mut().enumerate() {
          *value = value.filter(|_| step.writes & 1 << reg == 0);
       }
-      for access in accessed(step) {
+      let float = float(ix, step);
+      for access in accessed(ix, step, float.as_ref()) {
          let at = of(access.base).map(|base| self.past(base, access.offset));
          let on_stack = at.filter(|at| at.of == STACK).map(|at| at.offset);
          if access.write {
@@ -246,6 +255,15 @@ impl Trace {
          },
          _ => {},
       }
+      match float {
+         Some(Float::Copy { dst, src }) => {
+            state.regs[FLOATS + usize::from(dst)] = before[FLOATS + usize::from(src)];
+         },
+         Some(
+            Float::Zero(dst) | Float::Write(dst) | Float::Add { dst, .. } | Float::Mul { dst, .. },
+         ) => state.regs[FLOATS + usize::from(dst)] = None,
+         _ => {},
+      }
       if let Some((reg, by)) = step.writeback {
          state.regs[usize::from(reg)] = of(reg).map(|at| self.past(at, by));
       }
@@ -271,7 +289,26 @@ struct Access {
    write:  bool,
 }
 
-fn accessed(step: &Step) -> Vec<Access> {
+fn accessed(ix: &Index<'_>, step: &Step, float: Option<&Float>) -> Vec<Access> {
+   if matches!(step.native, Native::X86(_)) {
+      let reg = match (step.op, float) {
+         (_, Some(Float::Load(load))) => Some(FLOATS + usize::from(load.regs[0])),
+         (_, Some(&Float::Spill { reg, .. })) => Some(FLOATS + usize::from(reg)),
+         (Op::Load { reg, .. }, _) => Some(reg.into()),
+         (op, _) => op.stored_reg().map(|(reg, ..)| reg.into()),
+      };
+      let at = |access: selectable::Access| {
+         Access {
+            reg,
+            base: access.base,
+            offset: access.offset,
+            size: access.size.cast_signed(),
+            float: float.is_some(),
+            write: access.write,
+         }
+      };
+      return selectable::accesses(ix, step).into_iter().map(at).collect();
+   }
    let (first, second, base, offset, size, write) = match step.op {
       Op::Load {
          reg,
@@ -345,4 +382,94 @@ fn accessed(step: &Step) -> Vec<Access> {
    };
    let second = second.map(|reg| at(Some(reg), size.into()));
    std::iter::once(at(first, 0)).chain(second).collect()
+}
+
+#[cfg(test)]
+mod tests {
+   use phoenix_hook::image::Format;
+
+   use super::{
+      At,
+      Trace,
+   };
+   use crate::{
+      index::{
+         Index,
+         Isa,
+         op,
+      },
+      locate::elements::tests::{
+         BASE,
+         image,
+      },
+   };
+
+   fn trace(format: Format, isa: Isa, code: Vec<u8>) -> Trace {
+      let end = BASE + code.len();
+      let image = image(format, code);
+      let steps = op::decode(&image, isa, BASE, end);
+      Trace::of(&Index::new(&image, isa), &steps)
+   }
+
+   #[test]
+   fn a_list_is_walked_through_the_stack_to_a_call() {
+      // ldr x1, [x0, #8]; str x1, [sp, #16];
+      // loop: ldr x2, [sp, #16]; ldr x3, [x2, #24]; ldr s0, [x2, #4];
+      // add x2, x2, #32; str x2, [sp, #16]; cbnz x3, loop;
+      // mov x1, x3; bl .; ret
+      const CODE: [u32; 11] = [
+         0xF940_0401,
+         0xF900_0BE1,
+         0xF940_0BE2,
+         0xF940_0C43,
+         0xBD40_0440,
+         0x9100_8042,
+         0xF900_0BE2,
+         0xB5FF_FF63,
+         0xAA03_03E1,
+         0x9400_0000,
+         0xD65F_03C0,
+      ];
+      let code = CODE.iter().flat_map(|word| word.to_le_bytes()).collect();
+      let trace = trace(Format::MachO, Isa::Aarch64, code);
+      let [call] = trace.calls[..] else {
+         panic!("{:?}", trace.calls);
+      };
+      let font = trace.field(call.ints[1]).expect("loaded");
+      let size = trace.field(call.floats[0]).expect("loaded");
+      assert_eq!((font.offset, size), (24, At { offset: 4, ..font }));
+      assert_eq!(
+         trace.from[font.of],
+         Some(At {
+            of:     1,
+            offset: 8,
+         })
+      );
+      assert_eq!(trace.strides[font.of], 32);
+      assert_eq!(trace.fields(font.of, 4, true), [4]);
+   }
+
+   #[test]
+   fn a_list_is_walked_in_system_v_code() {
+      // mov rax, [rdi + 8];
+      // loop: mov [rsp - 16], rax; movss xmm0, [rax + 4]; mov rax, [rsp - 16];
+      // add rax, 24; cmp byte ptr [rax - 4], 0; jne loop; ret
+      let code = vec![
+         0x48, 0x8B, 0x47, 0x08, 0x48, 0x89, 0x44, 0x24, 0xF0, 0xF3, 0x0F, 0x10, 0x40, 0x04, 0x48,
+         0x8B, 0x44, 0x24, 0xF0, 0x48, 0x83, 0xC0, 0x18, 0x80, 0x78, 0xFC, 0x00, 0x75, 0xE7, 0xC3,
+      ];
+      let trace = trace(Format::Elf, Isa::X86_64 { win64: false }, code);
+      let list = Some(At {
+         of:     1,
+         offset: 8,
+      });
+      let of = trace
+         .from
+         .iter()
+         .position(|&from| from == list)
+         .expect("loaded");
+      assert_eq!(trace.strides[of], 24);
+      assert_eq!(trace.fields(of, 4, true), [4]);
+      assert_eq!(trace.fields(of, 1, false), [20]);
+   }
 }

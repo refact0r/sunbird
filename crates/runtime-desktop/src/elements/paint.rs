@@ -144,7 +144,7 @@ unsafe fn repaint(kind: usize, x: &mut [usize; 8]) {
    let Some(stack) = (unsafe { found.stack(window) }) else {
       return;
    };
-   let subject = usize::from(found.paints.subject[kind]);
+   let subject = found.paints.subject[kind];
    let (zoom, measured) = (zoom(), measured());
    let px = |len: &Len| {
       match len.now(zoom, &measured) {
